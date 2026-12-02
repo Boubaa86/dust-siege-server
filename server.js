@@ -574,7 +574,7 @@ app.post('/api/tournaments/:id/register',async(req,res)=>{
     const user=await authenticatedUser(req,res);if(!user)return;
     const id=String(req.params.id||'');
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))return res.status(400).json({error:'Tournoi invalide.'});
-    const response=await fetch(String(process.env.SUPABASE_URL).replace(/\\/+$/,'')+'/rest/v1/rpc/register_ds_tournament',{
+    const response=await fetch(String(process.env.SUPABASE_URL).replace(/\/+$/,'')+'/rest/v1/rpc/register_ds_tournament',{
       method:'POST',headers:{apikey:process.env.SUPABASE_SERVICE_ROLE_KEY,Authorization:'Bearer '+String(req.headers.authorization||'').slice(7),'Content-Type':'application/json'},
       body:JSON.stringify({p_tournament_id:id}),signal:AbortSignal.timeout(12000)
     });
@@ -588,7 +588,7 @@ app.delete('/api/tournaments/:id/register',async(req,res)=>{
     const user=await authenticatedUser(req,res);if(!user)return;
     const id=String(req.params.id||'');
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))return res.status(400).json({error:'Tournoi invalide.'});
-    const response=await fetch(String(process.env.SUPABASE_URL).replace(/\\/+$/,'')+'/rest/v1/rpc/unregister_ds_tournament',{
+    const response=await fetch(String(process.env.SUPABASE_URL).replace(/\/+$/,'')+'/rest/v1/rpc/unregister_ds_tournament',{
       method:'POST',headers:{apikey:process.env.SUPABASE_SERVICE_ROLE_KEY,Authorization:'Bearer '+String(req.headers.authorization||'').slice(7),'Content-Type':'application/json'},
       body:JSON.stringify({p_tournament_id:id}),signal:AbortSignal.timeout(12000)
     });
