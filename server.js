@@ -547,6 +547,37 @@ app.get('/claim',async(req,res)=>{try{const id=safeId(req.query.id),p=await getP
 
 // Arène autoritaire : mouvement, ennemis, tirs et dégâts calculés côté serveur.
 const rooms=new Map(),send=(ws,d)=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(d))},broadcast=(r,d)=>{for(const p of r.players.values())send(p.ws,d)};
+
+app.get('/api/public/analytics',async(_req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const [players,saves,matchMetrics,topRows]=await Promise.all([
+      supabase.from(TABLE).select('player_id',{count:'exact',head:true}),
+      supabase.from('game_saves').select('data').limit(2000),
+      renderPostgresReady()?getMatchMetrics():Promise.resolve(null),
+      renderPostgresReady()?getLeaderboard('week',10):Promise.resolve([])
+    ]);
+    if(players.error)throw players.error;
+    if(saves.error)throw saves.error;
+    const saveRows=saves.data||[];
+    const economy=saveRows.reduce((a,r)=>{const d=r.data||{};a.virtualCurrency+=num(d.bank);a.xp+=num(d.xp);return a},{virtualCurrency:0,xp:0});
+    const names=new Map();
+    const ids=(topRows||[]).map(r=>r.user_id);
+    if(ids.length){const p=await supabase.from(TABLE).select('player_id,name').in('player_id',ids);if(p.error)throw p.error;for(const row of p.data||[])names.set(row.player_id,safeName(row.name));}
+    const onlinePlayers=[...rooms.values()].reduce((n,r)=>n+r.players.size,0);
+    res.json({
+      ok:true,generatedAt:new Date().toISOString(),
+      totalPlayers:Number(players.count||0),onlinePlayers,activeRooms:rooms.size,
+      arenaRooms:[...rooms.values()].filter(r=>r.arena).length,
+      coopRooms:[...rooms.values()].filter(r=>!r.arena).length,
+      matches:matchMetrics?.totalMatches??null,matchesLast24h:matchMetrics?.matchesLast24h??null,
+      matchModes:matchMetrics?.modes||[],
+      topPlayers:(topRows||[]).map((r,i)=>({rank:i+1,name:names.get(r.user_id)||'Joueur',score:Number(r.total_score||0),kills:Number(r.total_kills||0),matches:Number(r.matches||0)})),
+      economy:{playersWithSaves:saveRows.length,...economy}
+    });
+  }catch(e){jsonError(res,e,'Impossible de charger les statistiques publiques.')}
+});
+
 const randSpawn=()=>{const a=Math.random()*Math.PI*2,r=5+Math.random()*5;return{x:Math.cos(a)*r,z:Math.sin(a)*r}};
 function makeRoom(name,arena){return{name,arena,players:new Map(),host:null,wave:1,enemies:[],enemyId:1,nextWaveAt:0,tick:null}}
 function spawnEnemy(r){const a=Math.random()*Math.PI*2,rad=28+Math.random()*8,boss=r.wave%5===0&&r.enemies.filter(e=>!e.dead).length===0;r.enemies.push({id:r.enemyId++,x:Math.cos(a)*rad,z:Math.sin(a)*rad,yaw:0,hp:boss?900+r.wave*80:90+r.wave*12,maxHp:boss?900+r.wave*80:90+r.wave*12,boss,dead:false,lastAttack:0})}
