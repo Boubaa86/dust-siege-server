@@ -540,7 +540,51 @@ app.post('/score',async(req,res)=>{try{const id=safeId(req.body?.id);if(!id)retu
 app.get('/top',async(_req,res)=>{try{const {data,error}=await supabase.from(TABLE).select('name, score, wave').order('score',{ascending:false}).limit(20);if(error)throw error;res.json((data||[]).map(p=>({n:p.name||'Joueur',s:p.score||0,w:p.wave||0})))}catch(e){jsonError(res,e,'Impossible de charger le classement.')}});
 app.get('/tournoi',async(_req,res)=>{try{const now=new Date(),start=new Date(now);start.setUTCHours(0,0,0,0);start.setUTCDate(start.getUTCDate()-((start.getUTCDay()+6)%7));const end=new Date(start);end.setUTCDate(end.getUTCDate()+7);const {data,error}=await supabase.from(TABLE).select('name, score, wave, updated_at').gte('updated_at',start.toISOString()).lt('updated_at',end.toISOString()).order('score',{ascending:false}).limit(20);if(error)throw error;res.json({endsIn:Math.max(0,end-now),list:(data||[]).map(p=>({n:p.name||'Joueur',s:p.score||0,w:p.wave||0}))})}catch(e){jsonError(res,e,'Impossible de charger le tournoi.')}});
 app.get('/stats',async(req,res)=>{try{const p=await getPlayer(req.query.id);if(!p)return res.json({games:0,kills:0,heads:0,acc:0,hits:0,shots:0,dmg:0,best:0,wave:0,fav:'—',tier:'Recrue',r:0});const r=Math.floor((p.score||0)/100),tiers=['Recrue','Soldat','Vétéran','Élite','Légende'];res.json({games:p.games||0,kills:p.kills||0,heads:p.heads||0,hits:p.hits||0,shots:p.shots||0,acc:p.shots?Math.round((p.hits||0)/p.shots*100):0,dmg:p.dmg||0,best:p.score||0,wave:p.wave||0,fav:p.fav||'—',tier:tiers[Math.min(4,Math.floor(r/100))],r})}catch(e){jsonError(res,e,'Impossible de charger les statistiques.')}});
-app.get('/shop',(_req,res)=>res.json({offers:[]}));app.get('/replay',(_req,res)=>res.json({frames:[]}));
+app.get('/shop',async(_req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const {data,error}=await supabase.from('ww_shop_catalog')
+      .select('id,name,description,category,price_credits,item_data')
+      .eq('active',true).order('price_credits',{ascending:true});
+    if(error)throw error;
+    res.json({offers:(data||[]).map(item=>({
+      id:item.id,name:item.name,description:item.description,
+      category:item.category,price:item.price_credits,itemData:item.item_data||{}
+    }))});
+  }catch(e){jsonError(res,e,'Impossible de charger la boutique WARWORLD.')}
+});
+app.get('/api/shop/purchases',async(req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res);if(!user)return;
+    const {data,error}=await supabase.from('ww_shop_purchases')
+      .select('item_id,item_name,price_credits,created_at')
+      .eq('user_id',user.id).order('created_at',{ascending:false});
+    if(error)throw error;
+    res.json({items:(data||[]).map(item=>({
+      id:item.item_id,name:item.item_name,price:item.price_credits,purchasedAt:item.created_at
+    }))});
+  }catch(e){jsonError(res,e,'Impossible de charger ta collection.')}
+});
+app.post('/api/shop/purchase',rateLimit({windowMs:60000,max:12}),async(req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res);if(!user)return;
+    const itemId=String(req.body?.itemId||'').trim().slice(0,80);
+    if(!/^[a-z0-9-]{2,80}$/i.test(itemId))return res.status(400).json({error:'Article invalide.'});
+    const {data,error}=await supabase.rpc('ww_purchase_shop_item',{p_user_id:user.id,p_item_id:itemId});
+    if(error)throw error;
+    if(data?.ok)return res.json(data);
+    const messages={
+      ALREADY_OWNED:'Tu possèdes déjà cet article.',
+      INSUFFICIENT_CREDITS:'Tu n’as pas assez de crédits.',
+      ITEM_UNAVAILABLE:'Cet article n’est plus disponible.'
+    };
+    const code=String(data?.code||'PURCHASE_FAILED');
+    return res.status(code==='INSUFFICIENT_CREDITS'?409:code==='ALREADY_OWNED'?409:400)
+      .json({ok:false,code,error:messages[code]||'Achat impossible.',balance:data?.balance});
+  }catch(e){jsonError(res,e,'Impossible de finaliser cet achat.')}
+});app.get('/replay',(_req,res)=>res.json({frames:[]}));
 app.post('/reg',async(req,res)=>{try{const id=safeId(req.body?.id);if(!id)return res.status(400).json({error:'Identifiant joueur manquant.'});let p=await getPlayer(id);if(!p?.referral_code)p=await putPlayer(id,{name:safeName(req.body?.name),referral_code:'AMI-'+randomBytes(3).toString('hex').toUpperCase()});res.json({code:p.referral_code})}catch(e){jsonError(res,e,'Impossible de créer le code de parrainage.')}});
 app.post('/ref',async(req,res)=>{try{const id=safeId(req.body?.id),code=String(req.body?.code||'').trim().toUpperCase();if(!id||!code)return res.status(400).json({ok:false,err:'Code ou joueur manquant.'});const {data:ref,error}=await supabase.from(TABLE).select('player_id,pending_bonus').eq('referral_code',code).maybeSingle();if(error)throw error;if(!ref)return res.json({ok:false,err:'Code invalide.'});if(ref.player_id===id)return res.json({ok:false,err:'Tu ne peux pas utiliser ton propre code.'});const me=await getPlayer(id);if(me?.referred_by)return res.json({ok:false,err:'Tu as déjà utilisé un code.'});await putPlayer(ref.player_id,{pending_bonus:(ref.pending_bonus||0)+1000});await putPlayer(id,{referred_by:ref.player_id});res.json({ok:true,bonus:1000})}catch(e){jsonError(res,e,'Impossible de valider le parrainage.')}});
 app.get('/claim',async(req,res)=>{try{const id=safeId(req.query.id),p=await getPlayer(id);if(!p)return res.json({pending:0});const pending=p.pending_bonus||0;if(pending>0)await putPlayer(id,{pending_bonus:0});res.json({pending})}catch(e){jsonError(res,e,'Impossible de récupérer le bonus.')}});
