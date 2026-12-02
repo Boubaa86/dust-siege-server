@@ -30,7 +30,7 @@ function rateLimit({windowMs=60000,max=40}={}) {
 app.use(['/score','/reg','/ref','/claim'],rateLimit({windowMs:60000,max:20}));
 app.use('/api/social',rateLimit({windowMs:60000,max:60}));
 
-app.use((req,res,next)=>{res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','Content-Type, Authorization');res.setHeader('Access-Control-Allow-Methods','GET, PUT, POST, OPTIONS');if(req.method==='OPTIONS')return res.sendStatus(204);next()});
+app.use((req,res,next)=>{res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','Content-Type, Authorization');res.setHeader('Access-Control-Allow-Methods','GET, PUT, POST, DELETE, OPTIONS');if(req.method==='OPTIONS')return res.sendStatus(204);next()});
 app.use(express.static('.'));
 const TABLE='dust_siege_players';
 const safeId=v=>String(v||'').trim().slice(0,80);
@@ -547,6 +547,56 @@ app.get('/claim',async(req,res)=>{try{const id=safeId(req.query.id),p=await getP
 
 // Arène autoritaire : mouvement, ennemis, tirs et dégâts calculés côté serveur.
 const rooms=new Map(),send=(ws,d)=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(d))},broadcast=(r,d)=>{for(const p of r.players.values())send(p.ws,d)};
+
+app.get('/api/public/missions',async(_req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const {data,error}=await supabase.from('ww_missions').select('id,title,description,mode,map_name,objective,config,status,updated_at').in('status',['ready','live']).order('updated_at',{ascending:false}).limit(100);
+    if(error)throw error;
+    res.json({items:data||[]});
+  }catch(e){jsonError(res,e,'Impossible de charger le catalogue de missions.')}
+});
+app.get('/api/public/tournaments',async(_req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const [tournaments,entries]=await Promise.all([
+      supabase.from('ds_community_tournaments').select('id,title,description,game_mode,starts_at,max_players,status,map_name,rules,results,result_published_at').in('status',['open','full','finished']).order('starts_at',{ascending:true}).limit(100),
+      supabase.from('ds_community_tournament_entries').select('tournament_id').limit(5000)
+    ]);
+    if(tournaments.error)throw tournaments.error;if(entries.error)throw entries.error;
+    const counts={};for(const e of entries.data||[])counts[e.tournament_id]=(counts[e.tournament_id]||0)+1;
+    res.json({items:(tournaments.data||[]).map(t=>({...t,registeredCount:counts[t.id]||0}))});
+  }catch(e){jsonError(res,e,'Impossible de charger les tournois.')}
+});
+app.post('/api/tournaments/:id/register',async(req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res);if(!user)return;
+    const id=String(req.params.id||'');
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))return res.status(400).json({error:'Tournoi invalide.'});
+    const response=await fetch(String(process.env.SUPABASE_URL).replace(/\\/+$/,'')+'/rest/v1/rpc/register_ds_tournament',{
+      method:'POST',headers:{apikey:process.env.SUPABASE_SERVICE_ROLE_KEY,Authorization:'Bearer '+String(req.headers.authorization||'').slice(7),'Content-Type':'application/json'},
+      body:JSON.stringify({p_tournament_id:id}),signal:AbortSignal.timeout(12000)
+    });
+    if(!response.ok){const detail=await response.text();return res.status(409).json({error:detail.includes('TOURNAMENT_FULL')?'Tournoi complet.':detail.includes('TOURNAMENT_NOT_OPEN')?'Inscriptions fermées.':'Inscription refusée.'});}
+    res.json({ok:true});
+  }catch(e){jsonError(res,e,'Impossible de s’inscrire au tournoi.')}
+});
+app.delete('/api/tournaments/:id/register',async(req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res);if(!user)return;
+    const id=String(req.params.id||'');
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))return res.status(400).json({error:'Tournoi invalide.'});
+    const response=await fetch(String(process.env.SUPABASE_URL).replace(/\\/+$/,'')+'/rest/v1/rpc/unregister_ds_tournament',{
+      method:'POST',headers:{apikey:process.env.SUPABASE_SERVICE_ROLE_KEY,Authorization:'Bearer '+String(req.headers.authorization||'').slice(7),'Content-Type':'application/json'},
+      body:JSON.stringify({p_tournament_id:id}),signal:AbortSignal.timeout(12000)
+    });
+    if(!response.ok)return res.status(409).json({error:'Annulation refusée.'});
+    res.json({ok:true});
+  }catch(e){jsonError(res,e,'Impossible d’annuler l’inscription.')}
+});
+
 
 app.get('/api/public/analytics',async(_req,res)=>{
   try{
