@@ -16,7 +16,7 @@ function getPool() {
       max: 8,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,
-      ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+      ssl: process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false },
       application_name: 'warworld-api'
     });
     pool.on('error', error => {
