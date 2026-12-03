@@ -740,7 +740,8 @@ async function paypalRequest(path, token, body) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown');
+    const safeIssues = Array.isArray(payload.details) ? payload.details.map(item => ({ issue: String(item.issue || '').slice(0,100), description: String(item.description || '').slice(0,240) })) : [];
+    console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown', JSON.stringify(safeIssues));
     throw new Error('PAYPAL_REQUEST_FAILED');
   }
   return payload;
