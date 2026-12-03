@@ -40,7 +40,13 @@ const NAME_PARTS_B=['Wolf','Viper','Falcon','Sniper','Raven','Tiger','Hawk','Pan
 async function ensurePlayerProfile(user){
   const playerId=safeId(user?.id);
   if(!playerId)throw new Error('Identifiant de compte manquant');
+  const preferredName=safeName(user?.user_metadata?.display_name||user?.user_metadata?.nickname||'');
   const player=await getPlayer(playerId);
+  // Le pseudo du compte Supabase est la source de vérité partagée avec le Hub.
+  if(preferredName && preferredName!=='Joueur'){
+    if(player?.name!==preferredName)return await putPlayer(playerId,{name:preferredName});
+    return player;
+  }
   if(player?.name&&player.name!=='Joueur')return player;
   for(let attempt=0;attempt<20;attempt++){
     const a=NAME_PARTS_A[Math.floor(Math.random()*NAME_PARTS_A.length)];
@@ -98,7 +104,7 @@ app.post('/api/agora/token', rateLimit({windowMs:60000,max:20}), async (req,res)
 // Activation des routes Amis & équipes
 registerSocialRoutes(app, supabase, authenticatedUser);
 
-app.get('/api/profil',async(req,res)=>{try{const u=await authenticatedUser(req,res);if(!u)return;const profile=await ensurePlayerProfile(u);const verified=!!u.email_confirmed_at;const developer=verified&&DEVELOPER_EMAILS.has(String(u.email||'').toLowerCase());res.json({message:'Accès autorisé !',userId:u.id,email:u.email,name:profile.name,pseudo:profile.name,developer,role:developer?'developer':'player'})}catch(e){jsonError(res,e,'Erreur interne du serveur.')}});
+app.get('/api/profil',async(req,res)=>{try{const u=await authenticatedUser(req,res);if(!u)return;const profile=await ensurePlayerProfile(u);const verified=!!u.email_confirmed_at;const developer=verified&&DEVELOPER_EMAILS.has(String(u.email||'').toLowerCase());const meta=u.user_metadata||{};res.setHeader('Cache-Control','no-store');res.json({message:'Accès autorisé !',userId:u.id,email:u.email,name:profile.name,pseudo:profile.name,avatar:meta.warworld_avatar||'🎖️',avatarCustom:meta.warworld_avatar_custom||{base:meta.warworld_avatar||'🎖️'},bio:meta.warworld_bio||'',developer,role:developer?'developer':'player'})}catch(e){jsonError(res,e,'Erreur interne du serveur.')}});
 
 app.post('/api/marketing/login',rateLimit({windowMs:60000,max:5}),async(req,res)=>{
   try{
