@@ -749,6 +749,10 @@ function paypalMoneyMatches(value, currency, pack) {
   return String(currency || '').toUpperCase() === 'EUR' &&
     Math.round(Number(value) * 100) === pack.cents;
 }
+app.get('/api/paypal/status', (_req,res) => {
+  res.setHeader('Cache-Control','no-store');
+  res.json({ available: paypalConfigured(), currency: 'EUR' });
+});
 app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store');
