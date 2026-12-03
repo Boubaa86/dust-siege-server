@@ -131,4 +131,42 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
       if (updateErr) throw updateErr; res.json({ ok: true });
     } catch (e) { fail(res, e, 'Impossible de répondre à l’invitation.'); }
   });
+
+  // Messagerie privée : réservée aux joueurs ayant accepté une demande d'ami.
+  const areFriends = async (a, b) => {
+    const { data, error } = await supabase.from('ds_friend_requests')
+      .select('id').eq('status', 'accepted')
+      .or(`and(requester_id.eq.${a},addressee_id.eq.${b}),and(requester_id.eq.${b},addressee_id.eq.${a})`).limit(1).maybeSingle();
+    if (error) throw error;
+    return !!data;
+  };
+  app.get('/api/social/messages', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const u = await user(req, res); if (!u) return;
+      const peer = String(req.query.with || '');
+      if (!isUuid(peer) || peer === u.id) return res.status(400).json({ error: 'Conversation invalide.' });
+      if (!(await areFriends(u.id, peer))) return res.status(403).json({ error: 'Ajoute ce joueur comme ami pour discuter.' });
+      const { data, error } = await supabase.from('ds_private_messages')
+        .select('id,sender_id,recipient_id,body,created_at')
+        .or(`and(sender_id.eq.${u.id},recipient_id.eq.${peer}),and(sender_id.eq.${peer},recipient_id.eq.${u.id})`)
+        .order('created_at', { ascending: true }).limit(100);
+      if (error) throw error;
+      res.json({ messages: data || [] });
+    } catch (e) { fail(res, e, 'Impossible de charger la conversation.'); }
+  });
+  app.post('/api/social/messages', async (req, res) => {
+    try {
+      const u = await user(req, res); if (!u) return;
+      const peer = String(req.body?.to || ''), body = String(req.body?.body || '').trim();
+      if (!isUuid(peer) || peer === u.id) return res.status(400).json({ error: 'Destinataire invalide.' });
+      if (!body || body.length > 1000) return res.status(400).json({ error: 'Message vide ou trop long (1 000 caractères maximum).' });
+      if (!(await areFriends(u.id, peer))) return res.status(403).json({ error: 'Tu dois être ami avec ce joueur pour lui écrire.' });
+      const { data, error } = await supabase.from('ds_private_messages')
+        .insert({ sender_id: u.id, recipient_id: peer, body }).select('id,sender_id,recipient_id,body,created_at').single();
+      if (error) throw error;
+      res.json({ ok: true, message: data });
+    } catch (e) { fail(res, e, 'Impossible d’envoyer le message.'); }
+  });
+
 }
