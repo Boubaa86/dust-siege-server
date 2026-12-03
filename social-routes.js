@@ -72,6 +72,15 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
     } catch (e) { fail(res, e, 'Recherche impossible.'); }
   });
 
+  app.post('/api/social/presence', async (req, res) => {
+    try {
+      const u = await user(req, res); if (!u) return;
+      const { error } = await supabase.from('ds_player_presence').upsert({ user_id: u.id, last_seen: new Date().toISOString() }, { onConflict: 'user_id' });
+      if (error) throw error;
+      res.setHeader('Cache-Control', 'no-store'); res.json({ ok: true });
+    } catch (e) { fail(res, e, 'Impossible de mettre à jour le statut.'); }
+  });
+
   app.get('/api/social', async (req, res) => {
     try {
       const u = await user(req, res); if (!u) return;
@@ -86,7 +95,11 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
       let profiles = [];
       if (ids.length) { const p = await supabase.from('ds_profiles').select('user_id,nickname').in('user_id', ids); if (p.error) throw p.error; profiles = p.data || []; }
       const byId = Object.fromEntries(profiles.map(p => [p.user_id, p.nickname]));
-      const friends = rows.filter(x => x.status === 'accepted').map(x => { const id = x.requester_id === u.id ? x.addressee_id : x.requester_id; return { id, nickname: byId[id] || 'Joueur' }; });
+      const friendIds = rows.filter(x => x.status === 'accepted').map(x => x.requester_id === u.id ? x.addressee_id : x.requester_id);
+      let presence = [];
+      if (friendIds.length) { const p = await supabase.from('ds_player_presence').select('user_id,last_seen').in('user_id', friendIds).gte('last_seen', new Date(Date.now() - 90 * 1000).toISOString()); if (p.error) throw p.error; presence = p.data || []; }
+      const onlineIds = new Set(presence.map(x => x.user_id));
+      const friends = rows.filter(x => x.status === 'accepted').map(x => { const id = x.requester_id === u.id ? x.addressee_id : x.requester_id; return { id, nickname: byId[id] || 'Joueur', online: onlineIds.has(id) }; });
       const incoming = rows.filter(x => x.status === 'pending' && x.addressee_id === u.id).map(x => ({ id: x.id, userId: x.requester_id, nickname: byId[x.requester_id] || 'Joueur' }));
       const outgoing = rows.filter(x => x.status === 'pending' && x.requester_id === u.id).map(x => ({ id: x.id, userId: x.addressee_id, nickname: 'En attente' }));
       const team = teamRows.data?.[0]?.ds_teams || null;
