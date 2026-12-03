@@ -700,6 +700,173 @@ wss.on('connection',ws=>{ws.on('message',async raw=>{let m;try{m=JSON.parse(raw.
  else if(m.t==='finish'&&r.arena)saveArenaPlayer(p,r);
  });ws.on('close',()=>{const r=ws.room,p=ws.player;if(r&&p)dropPlayer(r,p)});});
 const heartbeat=setInterval(()=>{for(const ws of wss.clients){if(ws.readyState!==WebSocket.OPEN)continue;if(ws.isAlive===false){ws.terminate();continue}ws.isAlive=false;ws.ping()}},30000);wss.on('connection',ws=>{ws.isAlive=true;ws.on('pong',()=>ws.isAlive=true)});
+
+/* Paiements PayPal WARWORLD — livraison serveur après capture vérifiée. */
+const PAYPAL_PACKS = Object.freeze({
+  'starter-500': { credits: 500, cents: 99, label: 'Pack recrue — 500 crédits' },
+  'soldier-1200': { credits: 1200, cents: 199, label: 'Pack soldat — 1 200 crédits' },
+  'commando-3000': { credits: 3000, cents: 499, label: 'Pack commando — 3 000 crédits' },
+  'elite-7000': { credits: 7000, cents: 999, label: 'Pack élite — 7 000 crédits' },
+  'legend-15000': { credits: 15000, cents: 1999, label: 'Pack légende — 15 000 crédits' }
+});
+const paypalConfigured = () =>
+  String(process.env.PAYPAL_ENV || '').toLowerCase() === 'live' &&
+  !!String(process.env.PAYPAL_CLIENT_ID || '').trim() &&
+  !!String(process.env.PAYPAL_CLIENT_SECRET || '').trim() &&
+  !!String(process.env.PAYPAL_WEBHOOK_ID || '').trim();
+const paypalBase = () => 'https://api-m.paypal.com';
+async function paypalAccessToken() {
+  if (!paypalConfigured()) throw new Error('PAYPAL_NOT_CONFIGURED');
+  const credentials = Buffer.from(
+    String(process.env.PAYPAL_CLIENT_ID).trim() + ':' + String(process.env.PAYPAL_CLIENT_SECRET).trim()
+  ).toString('base64');
+  const response = await fetch(paypalBase() + '/v1/oauth2/token', {
+    method: 'POST',
+    headers: { Authorization: 'Basic ' + credentials, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'grant_type=client_credentials'
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.access_token) {
+    console.error('PayPal OAuth failed:', response.status, body.error || body.message || 'unknown');
+    throw new Error('PAYPAL_AUTH_FAILED');
+  }
+  return body.access_token;
+}
+async function paypalRequest(path, token, body) {
+  const response = await fetch(paypalBase() + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) })
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown');
+    throw new Error('PAYPAL_REQUEST_FAILED');
+  }
+  return payload;
+}
+function paypalMoneyMatches(value, currency, pack) {
+  return String(currency || '').toUpperCase() === 'EUR' &&
+    Math.round(Number(value) * 100) === pack.cents;
+}
+app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const user = await authenticatedUser(req, res);
+    if (!user) return;
+    if (!paypalConfigured()) return res.status(503).json({ error: 'Le paiement PayPal réel n’est pas encore configuré par le responsable du compte.' });
+    const packId = String(req.body?.packId || '');
+    const pack = PAYPAL_PACKS[packId];
+    if (!pack) return res.status(400).json({ error: 'Pack de crédits invalide.' });
+    const internalId = randomUUID();
+    const { error: insertError } = await supabase.from('ww_paypal_orders').insert({
+      id: internalId, user_id: user.id, pack_id: packId,
+      credits: pack.credits, amount_cents: pack.cents, currency: 'EUR', status: 'pending'
+    });
+    if (insertError) throw insertError;
+    const token = await paypalAccessToken();
+    const hubUrl = String(process.env.PAYPAL_RETURN_URL || 'https://dust-siege-hub.onrender.com/').trim();
+    const order = await paypalRequest('/v2/checkout/orders', token, {
+      intent: 'CAPTURE',
+      purchase_units: [{
+        reference_id: internalId,
+        custom_id: internalId,
+        invoice_id: 'WW-' + internalId,
+        description: pack.label,
+        amount: { currency_code: 'EUR', value: (pack.cents / 100).toFixed(2) }
+      }],
+      application_context: {
+        brand_name: 'WARWORLD',
+        user_action: 'PAY_NOW',
+        return_url: hubUrl + (hubUrl.includes('?') ? '&' : '?') + 'paypal=return',
+        cancel_url: hubUrl + (hubUrl.includes('?') ? '&' : '?') + 'paypal=cancel'
+      }
+    });
+    if (!order.id || !Array.isArray(order.links)) throw new Error('PAYPAL_ORDER_INVALID');
+    const approval = order.links.find(link => link.rel === 'approve' || link.rel === 'payer-action');
+    if (!approval?.href) throw new Error('PAYPAL_APPROVAL_LINK_MISSING');
+    const { error: updateError } = await supabase.from('ww_paypal_orders')
+      .update({ paypal_order_id: order.id, status: 'created' }).eq('id', internalId).eq('user_id', user.id);
+    if (updateError) throw updateError;
+    res.json({ ok: true, orderId: order.id, approvalUrl: approval.href });
+  } catch (e) {
+    if (e?.message === 'PAYPAL_NOT_CONFIGURED') return res.status(503).json({ error: 'Le paiement PayPal réel n’est pas encore configuré.' });
+    jsonError(res, e, 'Impossible de préparer le paiement PayPal.');
+  }
+});
+app.post('/api/paypal/capture-order', rateLimit({ windowMs: 60000, max: 12 }), async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const user = await authenticatedUser(req, res);
+    if (!user) return;
+    if (!paypalConfigured()) return res.status(503).json({ error: 'Le paiement PayPal n’est pas configuré.' });
+    const orderId = String(req.body?.orderId || '').trim();
+    if (!/^[A-Z0-9-]{8,80}$/i.test(orderId)) return res.status(400).json({ error: 'Commande PayPal invalide.' });
+    const { data: row, error: lookupError } = await supabase.from('ww_paypal_orders')
+      .select('*').eq('paypal_order_id', orderId).eq('user_id', user.id).maybeSingle();
+    if (lookupError) throw lookupError;
+    if (!row) return res.status(404).json({ error: 'Commande introuvable pour ce compte WARWORLD.' });
+    if (row.status === 'paid') return res.json({ ok: true, delivered: true, alreadyDelivered: true, credits: row.credits });
+    const pack = PAYPAL_PACKS[row.pack_id];
+    if (!pack || row.credits !== pack.credits || row.amount_cents !== pack.cents || row.currency !== 'EUR')
+      return res.status(409).json({ error: 'Les informations de cette commande ne correspondent pas au catalogue.' });
+    const token = await paypalAccessToken();
+    const capture = await paypalRequest('/v2/checkout/orders/' + encodeURIComponent(orderId) + '/capture', token, {});
+    const purchase = capture.purchase_units?.[0];
+    const captureData = purchase?.payments?.captures?.[0];
+    if (capture.status !== 'COMPLETED' || captureData?.status !== 'COMPLETED' ||
+        purchase?.custom_id !== row.id ||
+        !paypalMoneyMatches(captureData?.amount?.value, captureData?.amount?.currency_code, pack)) {
+      return res.status(409).json({ error: 'PayPal n’a pas confirmé le montant attendu. Aucun crédit n’a été ajouté.' });
+    }
+    const { data: delivery, error: deliveryError } = await supabase.rpc('ww_paypal_fulfill_order', {
+      p_internal_order_id: row.id, p_capture_id: captureData.id
+    });
+    if (deliveryError) throw deliveryError;
+    if (!delivery?.ok) return res.status(409).json({ error: 'Paiement reçu, mais livraison à vérifier. Contacte le support avec ta commande.' });
+    res.json({ ok: true, delivered: true, alreadyDelivered: !!delivery.alreadyDelivered,
+      credits: Number(delivery.credits || row.credits), balance: delivery.balance ?? null });
+  } catch (e) {
+    if (e?.message === 'PAYPAL_NOT_CONFIGURED') return res.status(503).json({ error: 'Le paiement PayPal n’est pas configuré.' });
+    jsonError(res, e, 'Impossible de confirmer et livrer les crédits.');
+  }
+});
+app.post('/api/paypal/webhook', rateLimit({ windowMs: 60000, max: 60 }), async (req, res) => {
+  try {
+    if (!paypalConfigured()) return res.sendStatus(503);
+    const token = await paypalAccessToken();
+    const h = req.headers;
+    const verification = await paypalRequest('/v1/notifications/verify-webhook-signature', token, {
+      auth_algo: h['paypal-auth-algo'],
+      cert_url: h['paypal-cert-url'],
+      transmission_id: h['paypal-transmission-id'],
+      transmission_sig: h['paypal-transmission-sig'],
+      transmission_time: h['paypal-transmission-time'],
+      webhook_id: String(process.env.PAYPAL_WEBHOOK_ID).trim(),
+      webhook_event: req.body
+    });
+    if (verification.verification_status !== 'SUCCESS') return res.sendStatus(400);
+    if (req.body?.event_type !== 'PAYMENT.CAPTURE.COMPLETED') return res.json({ received: true });
+    const resource = req.body.resource || {};
+    const internalId = String(resource.custom_id || resource.supplementary_data?.related_ids?.order_id || '');
+    if (!/^[0-9a-f-]{36}$/i.test(internalId)) return res.json({ received: true, ignored: true });
+    const { data: row, error } = await supabase.from('ww_paypal_orders').select('*').eq('id', internalId).maybeSingle();
+    if (error) throw error;
+    if (!row) return res.json({ received: true, ignored: true });
+    const pack = PAYPAL_PACKS[row.pack_id];
+    if (!pack || resource.status !== 'COMPLETED' ||
+        !paypalMoneyMatches(resource.amount?.value, resource.amount?.currency_code, pack)) return res.sendStatus(400);
+    const { data: delivery, error: deliveryError } = await supabase.rpc('ww_paypal_fulfill_order', {
+      p_internal_order_id: row.id, p_capture_id: String(resource.id || '')
+    });
+    if (deliveryError) throw deliveryError;
+    if (!delivery?.ok) return res.status(409).json({ received: true, delivered: false });
+    res.json({ received: true, delivered: true });
+  } catch (e) {
+    jsonError(res, e, 'Erreur de traitement du webhook PayPal.');
+  }
+});
+
 app.get('/health',(_req,res)=>res.json({ok:true,websocket:true,arenaAuthority:true,renderPostgres:renderPostgresReady()}));
 const PORT=process.env.PORT||3000;server.listen(PORT,()=>console.log(`Dust Siege API + WebSocket en écoute sur ${PORT}`));
 initRenderPostgres().catch(e=>console.error('Initialisation Render PostgreSQL impossible :',e?.message||e));
