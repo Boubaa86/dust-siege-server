@@ -5,6 +5,50 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
   const clean = v => String(v || '').replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 20);
   const isUuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(v || ''));
   const user = async (req, res) => authenticatedUser(req, res);
+  const htmlSafe = value => String(value || '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  async function sendPlayerEmail(userId, eventType, subject, message) {
+    try {
+      const key = process.env.RESEND_API_KEY, from = process.env.WARWORLD_EMAIL_FROM;
+      if (!key || !from) return;
+      const { data: pref } = await supabase.from('ds_email_notification_preferences').select('email_enabled,friend_requests,team_invites,new_messages').eq('user_id', userId).maybeSingle();
+      if (!pref?.email_enabled || !pref[eventType]) return;
+      const { data: recent } = await supabase.from('ds_email_notification_log').select('id').eq('user_id', userId).eq('event_type', eventType).gte('sent_at', new Date(Date.now() - 10 * 60 * 1000).toISOString()).limit(1);
+      if (recent?.length) return;
+      const { data: account } = await supabase.auth.admin.getUserById(userId);
+      const email = account?.user?.email;
+      if (!email) return;
+      const safeSubject = htmlSafe(subject), safeMessage = htmlSafe(message);
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from, to: [email], subject: safeSubject + ' · WARWORLD', html: '<div style="font-family:Arial,sans-serif;background:#0a0f16;color:#f3f6fa;padding:28px;border-radius:14px"><h1 style="color:#ff9b42">WARWORLD</h1><p>' + safeMessage + '</p><p><a style="color:#ff9b42" href="https://dust-siege-hub.onrender.com/#amis">Ouvrir WARWORLD Hub</a></p><small>Tu peux modifier tes préférences dans ton compte. Ne réponds pas à cet e-mail.</small></div>' })
+      });
+      if (!response.ok) { const detail = await response.text(); console.error('WARWORLD email provider error:', response.status, detail.slice(0, 300)); return; }
+      await supabase.from('ds_email_notification_log').insert({ user_id: userId, event_type: eventType });
+    } catch (e) { console.error('WARWORLD email notification failed:', e?.message || e); }
+  }
+
+
+
+  app.get('/api/social/email-preferences', async (req, res) => {
+    try {
+      const u = await user(req, res); if (!u) return;
+      const { data, error } = await supabase.from('ds_email_notification_preferences').select('email_enabled,friend_requests,team_invites,new_messages').eq('user_id', u.id).maybeSingle();
+      if (error) throw error;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ preferences: data || { email_enabled: false, friend_requests: true, team_invites: true, new_messages: false } });
+    } catch (e) { fail(res, e, 'Impossible de charger les préférences e-mail.'); }
+  });
+  app.post('/api/social/email-preferences', async (req, res) => {
+    try {
+      const u = await user(req, res); if (!u) return;
+      const b = req.body || {};
+      const values = { user_id: u.id, email_enabled: !!b.email_enabled, friend_requests: b.friend_requests !== false, team_invites: b.team_invites !== false, new_messages: !!b.new_messages, updated_at: new Date().toISOString() };
+      const { error } = await supabase.from('ds_email_notification_preferences').upsert(values, { onConflict: 'user_id' });
+      if (error) throw error;
+      res.json({ ok: true, preferences: values });
+    } catch (e) { fail(res, e, 'Impossible d’enregistrer les préférences e-mail.'); }
+  });
 
   app.post('/api/social/profile', async (req, res) => {
     try {
@@ -63,6 +107,8 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
       if (existing?.status === 'pending') return res.status(409).json({ error: 'Une demande existe déjà.' });
       const { error } = await supabase.from('ds_friend_requests').insert({ requester_id: u.id, addressee_id: target, status: 'pending' });
       if (error) throw error;
+      const { data: sender } = await supabase.from('ds_profiles').select('nickname').eq('user_id', u.id).maybeSingle();
+      await sendPlayerEmail(target, 'friend_requests', 'Nouvelle demande d’ami', (sender?.nickname || 'Un joueur') + ' t’a envoyé une demande d’ami.');
       res.json({ ok: true });
     } catch (e) { fail(res, e, 'Impossible d’envoyer la demande.'); }
   });
@@ -75,6 +121,7 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
       const { data, error } = await supabase.from('ds_friend_requests').update({ status: accept ? 'accepted' : 'declined', updated_at: new Date().toISOString() }).eq('id', id).eq('addressee_id', u.id).eq('status', 'pending').select('id').maybeSingle();
       if (error) throw error;
       if (!data) return res.status(404).json({ error: 'Demande introuvable.' });
+      if (accept) { const { data: sender } = await supabase.from('ds_profiles').select('nickname').eq('user_id', u.id).maybeSingle(); await sendPlayerEmail((await supabase.from('ds_friend_requests').select('requester_id').eq('id', id).maybeSingle()).data?.requester_id, 'friend_requests', 'Demande d’ami acceptée', (sender?.nickname || 'Un joueur') + ' a accepté ta demande d’ami.'); }
       res.json({ ok: true });
     } catch (e) { fail(res, e, 'Impossible de répondre à la demande.'); }
   });
@@ -108,7 +155,10 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
       const { data: pending, error: pErr } = await supabase.from('ds_team_invites').select('id').eq('team_id', mine.team_id).eq('invitee_id', target).eq('status', 'pending').maybeSingle();
       if (pErr) throw pErr; if (pending) return res.status(409).json({ error: 'Invitation déjà envoyée.' });
       const { error } = await supabase.from('ds_team_invites').insert({ team_id: mine.team_id, inviter_id: u.id, invitee_id: target, status: 'pending' });
-      if (error) throw error; res.json({ ok: true });
+      if (error) throw error;
+      const { data: sender } = await supabase.from('ds_profiles').select('nickname').eq('user_id', u.id).maybeSingle();
+      await sendPlayerEmail(target, 'team_invites', 'Invitation dans une équipe', (sender?.nickname || 'Un joueur') + ' t’invite à rejoindre son équipe WARWORLD.');
+      res.json({ ok: true });
     } catch (e) { fail(res, e, 'Impossible d’inviter ce joueur.'); }
   });
 
@@ -165,6 +215,8 @@ export function registerSocialRoutes(app, supabase, authenticatedUser) {
       const { data, error } = await supabase.from('ds_private_messages')
         .insert({ sender_id: u.id, recipient_id: peer, body }).select('id,sender_id,recipient_id,body,created_at').single();
       if (error) throw error;
+      const { data: sender } = await supabase.from('ds_profiles').select('nickname').eq('user_id', u.id).maybeSingle();
+      await sendPlayerEmail(peer, 'new_messages', 'Nouveau message WARWORLD', (sender?.nickname || 'Un ami') + ' t’a envoyé un message privé. Connecte-toi au Hub pour le lire.');
       res.json({ ok: true, message: data });
     } catch (e) { fail(res, e, 'Impossible d’envoyer le message.'); }
   });
