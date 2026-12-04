@@ -70,7 +70,7 @@ async function sendNewsEmails(supabase, notification) {
   return { status: failed ? 'partial' : 'complete', sent, skipped, failed };
 }
 
-export function registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper) {
+export function registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper, rateLimit) {
   app.get('/api/player/notifications', async (req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -157,7 +157,7 @@ export function registerNotificationRoutes(app, supabase, authenticatedUser, req
     }
   });
 
-  app.post('/api/admin/notifications', async (req, res) => {
+  app.post('/api/admin/notifications', rateLimit({ windowMs: 60000, max: 5 }), async (req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const admin = await requireDeveloper(req, res); if (!admin) return;
