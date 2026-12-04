@@ -525,7 +525,10 @@ app.patch('/api/admin/shop/rotation',rateLimit({windowMs:60000,max:30}),async(re
     const id=String(req.body?.itemId||'').trim().slice(0,80);
     if(!/^[a-z0-9-]{2,80}$/i.test(id))return res.status(400).json({error:'Article invalide.'});
     const parseDate=value=>{if(value===null||value===''||value===undefined)return null;const d=new Date(value);if(!Number.isFinite(d.getTime()))throw new Error('Date de rotation invalide.');return d.toISOString()};
-    const patch={starts_at:parseDate(req.body?.startsAt),ends_at:parseDate(req.body?.endsAt),rotation_group:'weekly',sort_order:Math.max(0,Math.min(9999,Math.floor(Number(req.body?.sortOrder)||0))),featured:!!req.body?.featured};
+    const startsAt=parseDate(req.body?.startsAt);
+    const requestedEnd=parseDate(req.body?.endsAt);
+    const endsAt=requestedEnd||(startsAt?new Date(new Date(startsAt).getTime()+7*24*60*60*1000).toISOString():null);
+    const patch={starts_at:startsAt,ends_at:endsAt,rotation_group:'weekly',sort_order:Math.max(0,Math.min(9999,Math.floor(Number(req.body?.sortOrder)||0))),featured:!!req.body?.featured};
     if(patch.starts_at&&patch.ends_at&&new Date(patch.ends_at)<=new Date(patch.starts_at))return res.status(400).json({error:'La fin doit être après le début.'});
     const {data,error}=await supabase.from('ww_shop_catalog').update(patch).eq('id',id).select('id,name,starts_at,ends_at,rotation_group,sort_order,featured').maybeSingle();
     if(error)throw error;
