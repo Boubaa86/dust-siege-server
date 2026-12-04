@@ -493,7 +493,7 @@ app.post('/api/player/feedback',rateLimit({windowMs:60000,max:5}),async(req,res)
   try{
     const user=await authenticatedUser(req,res);if(!user)return;
     const category=String(req.body?.category||'suggestion').trim().slice(0,32);
-    const message=String(req.body?.message||'').replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]/g,'').trim().slice(0,2000);
+    const message=String(req.body?.message||'').trim().slice(0,2000);
     if(!['suggestion','bug','balance','other'].includes(category))return res.status(400).json({error:'Catégorie invalide.'});
     if(message.length<8)return res.status(400).json({error:'Écris au moins 8 caractères.'});
     const {data,error}=await supabase.from('ds_player_feedback').insert({user_id:user.id,category,message,status:'new'}).select('id,created_at').single();
