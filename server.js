@@ -219,6 +219,19 @@ app.get('/api/admin/online',async(req,res)=>{
   }catch(e){jsonError(res,e,'Impossible de charger les joueurs connectés.')}
 });
 
+app.get('/api/admin/messages',async(req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const admin=await requireDeveloper(req,res);if(!admin)return;
+    const limit=Math.min(100,Math.max(1,Math.floor(Number(req.query.limit)||50)));
+    const {data,error}=await supabase.from('ds_admin_message_audit')
+      .select('id,created_at,target_user_id,is_broadcast,message,recipient_count')
+      .order('created_at',{ascending:false}).limit(limit);
+    if(error)throw error;
+    res.json({items:data||[],generatedAt:new Date().toISOString()});
+  }catch(e){jsonError(res,e,'Impossible de charger l’historique des messages.')};
+});
+
 app.post('/api/admin/messages',rateLimit({windowMs:60000,max:20}),async(req,res)=>{
   try{
     res.setHeader('Cache-Control','no-store');
