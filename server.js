@@ -649,8 +649,17 @@ app.get('/api/shop/purchases',async(req,res)=>{
       .select('item_id,item_name,price_credits,created_at')
       .eq('user_id',user.id).order('created_at',{ascending:false});
     if(error)throw error;
-    res.json({items:(data||[]).map(item=>({
-      id:item.item_id,name:item.item_name,price:item.price_credits,purchasedAt:item.created_at
+    const purchases=data||[];
+    const ids=[...new Set(purchases.map(item=>item.item_id))];
+    let metadata={};
+    if(ids.length){
+      const catalog=await supabase.from('ww_shop_catalog').select('id,category,item_data').in('id',ids);
+      if(catalog.error)throw catalog.error;
+      metadata=Object.fromEntries((catalog.data||[]).map(item=>[item.id,item]));
+    }
+    res.json({items:purchases.map(item=>({
+      id:item.item_id,name:item.item_name,price:item.price_credits,purchasedAt:item.created_at,
+      category:metadata[item.item_id]?.category||null,itemData:metadata[item.item_id]?.item_data||{}
     }))});
   }catch(e){jsonError(res,e,'Impossible de charger ta collection.')}
 });
