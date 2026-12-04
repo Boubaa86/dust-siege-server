@@ -1,5 +1,5 @@
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const clean = (value, max) => String(value ?? '').replace(/[<>\\x00-\\x1f]/g, ' ').trim().slice(0, max);
+const clean = (value, max) => String(value ?? '').replace(/[<>\u0000-\u001f]/g, ' ').trim().slice(0, max);
 const html = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 
 async function sendNewsEmails(supabase, notification) {
