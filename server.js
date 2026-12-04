@@ -163,7 +163,7 @@ async function requireDeveloper(req,res){
 }
 
 // Notifications en jeu et annonces de nouveautés par e-mail (opt-in).
-registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper);
+registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper, rateLimit);
 
 const onlineSnapshot=()=>{
   const seen=new Map();
