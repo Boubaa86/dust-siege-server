@@ -473,6 +473,67 @@ app.post('/api/admin/codes/redeem', rateLimit({windowMs:60000,max:10}), async (r
   } catch(e) { jsonError(res,e,'Impossible d’activer cette récompense.'); }
 });
 
+/* Récompenses promotionnelles utilisables par les joueurs connectés, avec les mêmes codes que la console. */
+app.post('/api/player/codes/redeem',rateLimit({windowMs:60000,max:8}),async(req,res)=>{
+  try{
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res);if(!user)return;
+    const code=normalizeAdminRewardCode(req.body?.code);
+    if(code.length<6)return res.status(400).json({error:'Saisis un code valide.'});
+    const codeHash=createHash('sha256').update(code,'utf8').digest('hex');
+    const {data,error}=await supabase.rpc('ds_admin_redeem_reward_code',{p_code_hash:codeHash,p_user_id:user.id});
+    if(error)throw error;
+    if(!data?.ok)return res.status(400).json({error:data?.error||'Ce code ne peut pas être utilisé.'});
+    res.json({ok:true,...data});
+  }catch(e){jsonError(res,e,'Impossible d’activer ce code.')}
+});
+
+/* Avis des joueurs : enregistrés côté serveur et consultables dans Command Center. */
+app.post('/api/player/feedback',rateLimit({windowMs:60000,max:5}),async(req,res)=>{
+  try{
+    const user=await authenticatedUser(req,res);if(!user)return;
+    const category=String(req.body?.category||'suggestion').trim().slice(0,32);
+    const message=String(req.body?.message||'').trim().slice(0,2000);
+    if(!['suggestion','bug','balance','other'].includes(category))return res.status(400).json({error:'Catégorie invalide.'});
+    if(message.length<8)return res.status(400).json({error:'Écris au moins 8 caractères.'});
+    const {data,error}=await supabase.from('ds_player_feedback').insert({user_id:user.id,category,message,status:'new'}).select('id,created_at').single();
+    if(error)throw error;
+    res.status(201).json({ok:true,id:data.id,createdAt:data.created_at});
+  }catch(e){jsonError(res,e,'Impossible d’envoyer ton commentaire.')}
+});
+app.get('/api/admin/player-feedback',async(req,res)=>{
+  try{
+    const user=await requireDeveloper(req,res);if(!user)return;
+    const {data,error}=await supabase.from('ds_player_feedback').select('id,user_id,category,message,status,created_at').order('created_at',{ascending:false}).limit(100);
+    if(error)throw error;
+    res.json({items:data||[]});
+  }catch(e){jsonError(res,e,'Impossible de charger les commentaires des joueurs.')}
+});
+
+/* Rotation boutique : les fenêtres de dates rendent les nouveautés visibles automatiquement. */
+app.get('/api/admin/shop/rotation',async(req,res)=>{
+  try{
+    const user=await requireDeveloper(req,res);if(!user)return;
+    const {data,error}=await supabase.from('ww_shop_catalog').select('id,name,description,category,price_credits,active,starts_at,ends_at,rotation_group,sort_order,featured').order('sort_order',{ascending:true}).limit(200);
+    if(error)throw error;
+    res.json({items:data||[],rotationDays:7});
+  }catch(e){jsonError(res,e,'Impossible de charger la programmation de la boutique.')}
+});
+app.patch('/api/admin/shop/rotation',rateLimit({windowMs:60000,max:30}),async(req,res)=>{
+  try{
+    const user=await requireDeveloper(req,res);if(!user)return;
+    const id=String(req.body?.itemId||'').trim().slice(0,80);
+    if(!/^[a-z0-9-]{2,80}$/i.test(id))return res.status(400).json({error:'Article invalide.'});
+    const parseDate=value=>{if(value===null||value===''||value===undefined)return null;const d=new Date(value);if(!Number.isFinite(d.getTime()))throw new Error('Date de rotation invalide.');return d.toISOString()};
+    const patch={starts_at:parseDate(req.body?.startsAt),ends_at:parseDate(req.body?.endsAt),rotation_group:'weekly',sort_order:Math.max(0,Math.min(9999,Math.floor(Number(req.body?.sortOrder)||0))),featured:!!req.body?.featured};
+    if(patch.starts_at&&patch.ends_at&&new Date(patch.ends_at)<=new Date(patch.starts_at))return res.status(400).json({error:'La fin doit être après le début.'});
+    const {data,error}=await supabase.from('ww_shop_catalog').update(patch).eq('id',id).select('id,name,starts_at,ends_at,rotation_group,sort_order,featured').maybeSingle();
+    if(error)throw error;
+    if(!data)return res.status(404).json({error:'Article introuvable.'});
+    res.json({ok:true,item:data});
+  }catch(e){jsonError(res,e,'Impossible d’enregistrer la rotation.')}
+});
+
 
 /* Admin expansion: read-only analytics, economy, tournaments and private developer sandbox. */
 app.get('/api/admin/economy',async(req,res)=>{
@@ -562,14 +623,19 @@ app.get('/stats',async(req,res)=>{try{const p=await getPlayer(req.query.id);if(!
 app.get('/shop',async(_req,res)=>{
   try{
     res.setHeader('Cache-Control','no-store');
+    const now=new Date().toISOString();
     const {data,error}=await supabase.from('ww_shop_catalog')
-      .select('id,name,description,category,price_credits,item_data')
-      .eq('active',true).order('price_credits',{ascending:true});
+      .select('id,name,description,category,price_credits,item_data,starts_at,ends_at,rotation_group,sort_order,featured')
+      .eq('active',true).or('starts_at.is.null,starts_at.lte.'+now)
+      .or('ends_at.is.null,ends_at.gt.'+now)
+      .order('featured',{ascending:false}).order('sort_order',{ascending:true}).order('price_credits',{ascending:true});
     if(error)throw error;
     res.json({offers:(data||[]).map(item=>({
       id:item.id,name:item.name,description:item.description,
-      category:item.category,price:item.price_credits,itemData:item.item_data||{}
-    }))});
+      category:item.category,price:item.price_credits,itemData:item.item_data||{},
+      startsAt:item.starts_at||null,endsAt:item.ends_at||null,
+      rotationGroup:item.rotation_group||'weekly',featured:!!item.featured
+    })),rotation:{days:7,checkedAt:now}});
   }catch(e){jsonError(res,e,'Impossible de charger la boutique WARWORLD.')}
 });
 app.get('/api/shop/purchases',async(req,res)=>{
