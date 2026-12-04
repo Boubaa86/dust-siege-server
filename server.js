@@ -5,6 +5,7 @@ import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { supabase, authSupabase } from './supabase.js';
 import { registerSocialRoutes } from './social-routes.js';
+import { registerNotificationRoutes } from './notifications.js';
 import agoraToken from 'agora-token';
 import { initRenderPostgres, renderPostgresReady, recordMatch, getMatchHistory, getMatchMetrics, getLeaderboard } from './render-db.js';
 const { RtcTokenBuilder, RtcRole } = agoraToken;
@@ -160,6 +161,9 @@ async function requireDeveloper(req,res){
   }
   return user;
 }
+
+// Notifications en jeu et annonces de nouveautés par e-mail (opt-in).
+registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper);
 
 const onlineSnapshot=()=>{
   const seen=new Map();
