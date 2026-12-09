@@ -1,0 +1,27 @@
+name: WARWORLD server tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check JavaScript syntax
+        run: |
+          node --check server.js
+          node --check notifications.js
+          node --check social-routes.js
+          node --check render-db.js
+          node --check supabase.js
+      - name: Run notification API tests
+        run: npm test

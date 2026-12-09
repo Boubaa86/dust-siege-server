@@ -142,6 +142,49 @@ export function registerNotificationRoutes(app, supabase, authenticatedUser, req
     }
   });
 
+  app.post('/api/player/notifications/test-email', rateLimit({ windowMs: 60000, max: 3 }), async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const user = await authenticatedUser(req, res);
+      if (!user) return;
+      if (!user.email_confirmed_at) {
+        return res.status(403).json({ error: 'Confirme ton adresse e-mail avant de demander un test.' });
+      }
+
+      const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+      const from = String(process.env.WARWORLD_EMAIL_FROM || '').trim();
+      if (!apiKey || !from) {
+        return res.status(503).json({ error: 'L’envoi d’e-mails n’est pas configuré sur le serveur.' });
+      }
+
+      const { data: account, error: accountError } = await supabase.auth.admin.getUserById(user.id);
+      if (accountError) throw accountError;
+      const email = String(account?.user?.email || '').trim();
+      if (!email || email.toLowerCase() !== String(user.email || '').trim().toLowerCase()) {
+        return res.status(404).json({ error: 'Adresse e-mail du compte introuvable.' });
+      }
+
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from,
+          to: [email],
+          subject: 'WARWORLD — e-mail de test',
+          html: '<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;background:#101722;color:#edf4ff;padding:26px;border-radius:14px"><div style="letter-spacing:4px;color:#7dd3fc;font-weight:bold">WARWORLD</div><h1 style="font-size:22px">Ton e-mail de test fonctionne.</h1><p>Cette adresse est bien reliée à ton compte WARWORLD. Tu peux fermer ce message.</p></div>'
+        })
+      });
+      if (!response.ok) {
+        console.error('WARWORLD test email provider error:', response.status);
+        return res.status(502).json({ error: 'Le fournisseur d’e-mails a refusé le message de test.' });
+      }
+      res.json({ ok: true, message: 'E-mail de test envoyé. Vérifie ta boîte de réception.' });
+    } catch (error) {
+      console.error('WARWORLD test email:', error?.message);
+      res.status(500).json({ error: 'Impossible d’envoyer le message de test.' });
+    }
+  });
+
   app.get('/api/admin/notifications', async (req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
