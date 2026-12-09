@@ -18,7 +18,8 @@ function createHarness({ user, account, apiKey = 'test-resend-key', from = 'WARW
   const routes = new Map();
   const app = {
     get(path, ...handlers) { routes.set('GET ' + path, handlers); },
-    post(path, ...handlers) { routes.set('POST ' + path, handlers); }
+    post(path, ...handlers) { routes.set('POST ' + path, handlers); },
+    put(path, ...handlers) { routes.set('PUT ' + path, handlers); }
   };
   const sent = [];
   let accountLookupCount = 0;
