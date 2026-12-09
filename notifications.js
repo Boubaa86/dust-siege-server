@@ -71,6 +71,47 @@ async function sendNewsEmails(supabase, notification) {
 }
 
 export function registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper, rateLimit) {
+  app.post('/api/player/notification-email-test', rateLimit({ windowMs: 60 * 60 * 1000, max: 3 }), async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const user = await authenticatedUser(req, res);
+      if (!user) return;
+      if (!user.email_confirmed_at || !user.email) {
+        return res.status(403).json({ error: 'Confirme ton adresse e-mail avant de demander un test.' });
+      }
+      const { data: preference, error: preferenceError } = await supabase
+        .from('ww_notification_preferences').select('email_news').eq('user_id', user.id).maybeSingle();
+      if (preferenceError) throw preferenceError;
+      if (!preference?.email_news) {
+        return res.status(409).json({ error: 'Active d’abord les e-mails de nouveautés dans les paramètres.' });
+      }
+      const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+      const from = String(process.env.WARWORLD_EMAIL_FROM || '').trim();
+      if (!apiKey || !from) {
+        return res.status(503).json({ error: 'L’envoi d’e-mails n’est pas encore configuré.' });
+      }
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from,
+          to: [String(user.email).trim()],
+          subject: 'WARWORLD — Test des notifications',
+          html: '<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;background:#101722;color:#edf4ff;padding:28px;border-radius:14px"><div style="letter-spacing:4px;color:#7dd3fc;font-weight:bold">WARWORLD</div><h1>Tout fonctionne !</h1><p>Ce message confirme que les e-mails de nouveautés WARWORLD sont activés pour ton compte.</p><p style="color:#94a3b8;font-size:12px">Tu peux désactiver ces e-mails dans les paramètres du jeu.</p></div>'
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        console.error('WARWORLD test email provider error:', response.status, clean(payload?.message || payload?.name || 'provider_error', 100));
+        return res.status(502).json({ error: 'Le fournisseur d’e-mails a refusé le message de test.' });
+      }
+      res.json({ ok: true, message: 'E-mail de test envoyé. Vérifie ta boîte de réception et les spams.' });
+    } catch (error) {
+      console.error('WARWORLD test email:', error?.message);
+      res.status(500).json({ error: 'Impossible d’envoyer le message de test.' });
+    }
+  });
+
   app.get('/api/player/notifications', async (req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
