@@ -901,6 +901,9 @@ app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), asy
     res.json({ ok: true, orderId: order.id, approvalUrl: approval.href });
   } catch (e) {
     if (e?.message === 'PAYPAL_NOT_CONFIGURED') return res.status(503).json({ error: 'Le paiement PayPal réel n’est pas encore configuré.' });
+    if (e?.message === 'PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({ error: 'PayPal bloque le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte doit résoudre la restriction auprès de PayPal.' });
+    if (e?.message === 'PAYPAL_AUTH_FAILED') return res.status(503).json({ error: 'PayPal refuse l’authentification de la boutique. Les identifiants API configurés sur le serveur doivent être vérifiés.' });
+    if (e?.message === 'PAYPAL_REQUEST_FAILED') return res.status(502).json({ error: 'PayPal a refusé la préparation du paiement. Aucun crédit n’a été ajouté. Réessaie plus tard.' });
     jsonError(res, e, 'Impossible de préparer le paiement PayPal.');
   }
 });
@@ -1026,7 +1029,9 @@ app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), asyn
     res.json({ok:true,orderId:order.id,approvalUrl:approval.href,modId,name:mod.name,amountCents:mod.cents});
   } catch(e) {
     if(e?.message==='PAYPAL_NOT_CONFIGURED') return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
-    if(e?.message==='PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({error:'PayPal bloque actuellement le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte PayPal doit résoudre cette restriction dans son espace PayPal.'});
+    if(e?.message==='PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({error:'PayPal bloque le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte doit résoudre la restriction auprès de PayPal.'});
+    if(e?.message==='PAYPAL_AUTH_FAILED') return res.status(503).json({error:'PayPal refuse l’authentification de la boutique. Les identifiants API configurés sur le serveur doivent être vérifiés.'});
+    if(e?.message==='PAYPAL_REQUEST_FAILED') return res.status(502).json({error:'PayPal a refusé la préparation du paiement. Aucun mod n’a été débloqué. Réessaie plus tard.'});
     jsonError(res,e,'Impossible de préparer le paiement PayPal du mod.');
   }
 });
