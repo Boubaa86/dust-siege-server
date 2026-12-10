@@ -811,6 +811,7 @@ const PAYPAL_PACKS = Object.freeze({
   'elite-7000': { credits: 7000, cents: 999, label: 'Pack élite — 7 000 crédits' },
   'legend-15000': { credits: 15000, cents: 1999, label: 'Pack légende — 15 000 crédits' }
 });
+let paypalAccountRestrictionDetected = false;
 const paypalConfigured = () =>
   String(process.env.PAYPAL_ENV || '').toLowerCase() === 'live' &&
   !!String(process.env.PAYPAL_CLIENT_ID || '').trim() &&
@@ -845,6 +846,7 @@ async function paypalRequest(path, token, body) {
     const safeIssues = Array.isArray(payload.details) ? payload.details.map(item => ({ issue: String(item.issue || '').slice(0,100), description: String(item.description || '').slice(0,240) })) : [];
     console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown', JSON.stringify(safeIssues));
     if (safeIssues.some(item => item.issue === 'PAYEE_ACCOUNT_RESTRICTED')) {
+      paypalAccountRestrictionDetected = true;
       throw new Error('PAYPAL_PAYEE_ACCOUNT_RESTRICTED');
     }
     throw new Error('PAYPAL_REQUEST_FAILED');
@@ -857,9 +859,18 @@ function paypalMoneyMatches(value, currency, pack) {
 }
 app.get('/api/paypal/status', (_req,res) => {
   res.setHeader('Cache-Control','no-store');
-  res.json({ available: paypalConfigured(), currency: 'EUR' });
+  const restricted = paypalAccountRestrictionDetected;
+  res.json({
+    available: paypalConfigured() && !restricted,
+    reason: restricted ? 'merchant_restricted' : (paypalConfigured() ? null : 'not_configured'),
+    message: restricted
+      ? 'PayPal a bloqué le compte vendeur. Les achats sont temporairement désactivés jusqu’à la levée de la restriction par PayPal.'
+      : (paypalConfigured() ? '' : 'Le paiement PayPal n’est pas encore configuré.'),
+    currency: 'EUR'
+  });
 });
 app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), async (req, res) => {
+  let internalOrderId = null;
   try {
     res.setHeader('Cache-Control', 'no-store');
     const user = await authenticatedUser(req, res);
@@ -869,6 +880,7 @@ app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), asy
     const pack = PAYPAL_PACKS[packId];
     if (!pack) return res.status(400).json({ error: 'Pack de crédits invalide.' });
     const internalId = randomUUID();
+    internalOrderId = internalId;
     const { error: insertError } = await supabase.from('ww_paypal_orders').insert({
       id: internalId, user_id: user.id, pack_id: packId,
       credits: pack.credits, amount_cents: pack.cents, currency: 'EUR', status: 'pending'
@@ -900,6 +912,7 @@ app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), asy
     if (updateError) throw updateError;
     res.json({ ok: true, orderId: order.id, approvalUrl: approval.href });
   } catch (e) {
+    if (internalOrderId) await supabase.from('ww_paypal_orders').update({ status: 'failed' }).eq('id', internalOrderId);
     if (e?.message === 'PAYPAL_NOT_CONFIGURED') return res.status(503).json({ error: 'Le paiement PayPal réel n’est pas encore configuré.' });
     if (e?.message === 'PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({ error: 'PayPal bloque le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte doit résoudre la restriction auprès de PayPal.' });
     if (e?.message === 'PAYPAL_AUTH_FAILED') return res.status(503).json({ error: 'PayPal refuse l’authentification de la boutique. Les identifiants API configurés sur le serveur doivent être vérifiés.' });
@@ -988,6 +1001,7 @@ app.post('/api/mods/redeem-code', rateLimit({windowMs:60000,max:8}), async (req,
 });
 
 app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), async (req,res) => {
+  let internalOrderId = null;
   try {
     res.setHeader('Cache-Control','no-store');
     const user = await authenticatedUser(req,res); if(!user) return;
@@ -1000,6 +1014,7 @@ app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), asyn
     if(ownedError) throw ownedError;
     if(owned) return res.status(409).json({error:'Tu possèdes déjà ce mod.'});
     const internalId = randomUUID();
+    internalOrderId = internalId;
     const {error:insertError} = await supabase.from('ww_mod_paypal_orders').insert({
       id:internalId,user_id:user.id,mod_id:modId,mod_name:mod.name,
       amount_cents:mod.cents,currency:'EUR',status:'pending'
@@ -1028,6 +1043,7 @@ app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), asyn
     if(updateError) throw updateError;
     res.json({ok:true,orderId:order.id,approvalUrl:approval.href,modId,name:mod.name,amountCents:mod.cents});
   } catch(e) {
+    if(internalOrderId) await supabase.from('ww_mod_paypal_orders').update({status:'failed'}).eq('id',internalOrderId);
     if(e?.message==='PAYPAL_NOT_CONFIGURED') return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
     if(e?.message==='PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({error:'PayPal bloque le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte doit résoudre la restriction auprès de PayPal.'});
     if(e?.message==='PAYPAL_AUTH_FAILED') return res.status(503).json({error:'PayPal refuse l’authentification de la boutique. Les identifiants API configurés sur le serveur doivent être vérifiés.'});
