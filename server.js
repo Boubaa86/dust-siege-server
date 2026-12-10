@@ -955,6 +955,32 @@ app.get('/api/mods/purchases', async (req,res) => {
     res.json({items:(data||[]).map(row=>({id:row.mod_id,name:row.mod_name,priceCents:row.price_cents,createdAt:row.created_at}))});
   } catch(e) { jsonError(res,e,'Impossible de charger les mods achetés.'); }
 });
+
+/* Activation des codes DUST remis manuellement après vérification d'un achat. */
+app.post('/api/mods/redeem-code', rateLimit({windowMs:60000,max:8}), async (req,res) => {
+  try {
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res); if(!user) return;
+    const code=String(req.body?.code||'').toUpperCase().replace(/\\s+/g,'').trim();
+    if(!/^DUST-[A-Z0-9]{6,12}$/.test(code))
+      return res.status(400).json({error:'Code invalide. Vérifie le format DUST-XXXXXX.'});
+    const codeHash=createHash('sha256').update(code,'utf8').digest('hex');
+    const {data:result,error}=await supabase.rpc('ww_mod_redeem_code',{
+      p_user_id:user.id,p_code_hash:codeHash
+    });
+    if(error) throw error;
+    if(!result?.ok){
+      const messages={
+        INVALID_CODE:'Code invalide.',
+        CODE_ALREADY_USED:'Ce code a déjà été utilisé.',
+        ALREADY_OWNED:'Tu possèdes déjà ce mod.'
+      };
+      return res.status(409).json({error:messages[result?.error]||'Ce code ne peut pas être utilisé.'});
+    }
+    res.json({ok:true,modId:result.modId,name:result.name});
+  } catch(e) { jsonError(res,e,'Impossible de valider ce code.'); }
+});
+
 app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), async (req,res) => {
   try {
     res.setHeader('Cache-Control','no-store');
