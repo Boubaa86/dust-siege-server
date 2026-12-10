@@ -184,8 +184,8 @@ function validateCreativeBlueprint(value){
 app.post('/api/creative/maps',rateLimit({windowMs:60000,max:5}),async(req,res)=>{
  try{
   const user=await authenticatedUser(req,res);if(!user)return;
-  const title=String(req.body?.title||'').trim().replace(/[<>\\u0000-\\u001f]/g,'').slice(0,48);
-  const description=String(req.body?.description||'').trim().replace(/[<>\\u0000-\\u001f]/g,'').slice(0,500);
+  const title=String(req.body?.title||'').trim().replace(/[<>\u0000-\u001f]/g,'').slice(0,48);
+  const description=String(req.body?.description||'').trim().replace(/[<>\u0000-\u001f]/g,'').slice(0,500);
   if(title.length<3)return res.status(400).json({error:'Le nom de la carte doit contenir au moins 3 caractères.'});
   const mapData=validateCreativeBlueprint(req.body?.mapData);
   if(!mapData.length)return res.status(400).json({error:'Ajoute au moins un objet avant de proposer ta carte.'});
@@ -219,7 +219,7 @@ app.patch('/api/admin/creative/maps/:id',async(req,res)=>{
   if(!['approved','rejected','event'].includes(status))return res.status(400).json({error:'Statut invalide.'});
   const patch={status,updated_at:new Date().toISOString()};
   if(status==='event'){
-   const eventTitle=String(req.body?.eventTitle||'').trim().replace(/[<>\\u0000-\\u001f]/g,'').slice(0,64);
+   const eventTitle=String(req.body?.eventTitle||'').trim().replace(/[<>\u0000-\u001f]/g,'').slice(0,64);
    if(eventTitle.length<3)return res.status(400).json({error:'Le titre de l’événement est trop court.'});
    const starts=req.body?.eventStartsAt?new Date(req.body.eventStartsAt):null;
    if(starts&&!Number.isFinite(starts.getTime()))return res.status(400).json({error:'Date d’événement invalide.'});
