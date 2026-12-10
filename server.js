@@ -163,6 +163,73 @@ async function requireDeveloper(req,res){
   return user;
 }
 
+
+// Creative Workshop submissions — player-owned maps, moderated before becoming public events.
+const WW_CREATIVE_KINDS = new Set([
+'wall','cover','crate','ramp','platform','sandbag','barrier','fence','gate','door','window','stairs','ladder','bridge','tower','watchtower','bunker','pillbox','barricade','checkpoint',
+'road','asphalt','sidewalk','curb','concrete','metal_floor','wood_floor','gravel','sand','snow_patch','grass_patch','water_pool','pond','canal','rock','boulder','cliff','hill','tree','pine',
+'bush','palm','dead_tree','log','stump','flower','cactus','lamp','streetlight','floodlight','spotlight','fire','smoke','campfire','torch','beacon','flag','flagpole','sign','billboard',
+'bench','table','chair','bed','locker','shelf','desk','computer','radio','antenna','satellite','generator','fuel_tank','barrel','oil_drum','container','shipping_container','truck','jeep','tank','helicopter',
+'plane_wreck','car_wreck','tire_stack','ammo_box','medical_box','weapon_rack','turret','watch_post','radar','crate_stack','pallet','pipe','vent','fan','air_conditioner','roof','awning','tent','camo_net','sand_dune','ice_block','statue','fountain','flag_marker','target','dummy'
+]);
+function validateCreativeBlueprint(value){
+ if(!Array.isArray(value)||value.length>1000)throw new Error('La carte doit contenir au maximum 1 000 objets.');
+ return value.map((o)=>{
+  if(!o||!WW_CREATIVE_KINDS.has(String(o.kind)))throw new Error('Un objet de la carte est invalide.');
+  const x=Number(o.x),z=Number(o.z),rot=Number(o.rot||0);
+  if(!Number.isFinite(x)||!Number.isFinite(z)||!Number.isFinite(rot)||Math.abs(x)>55||Math.abs(z)>55)throw new Error('Position d’objet invalide.');
+  return {kind:String(o.kind),x:Math.round(x*100)/100,z:Math.round(z*100)/100,rot:Math.round(rot*1000)/1000};
+ });
+}
+app.post('/api/creative/maps',rateLimit({windowMs:60000,max:5}),async(req,res)=>{
+ try{
+  const user=await authenticatedUser(req,res);if(!user)return;
+  const title=String(req.body?.title||'').trim().replace(/[<>\\u0000-\\u001f]/g,'').slice(0,48);
+  const description=String(req.body?.description||'').trim().replace(/[<>\\u0000-\\u001f]/g,'').slice(0,500);
+  if(title.length<3)return res.status(400).json({error:'Le nom de la carte doit contenir au moins 3 caractères.'});
+  const mapData=validateCreativeBlueprint(req.body?.mapData);
+  if(!mapData.length)return res.status(400).json({error:'Ajoute au moins un objet avant de proposer ta carte.'});
+  const profile=await ensurePlayerProfile(user);
+  const {data,error}=await supabase.from('ww_creative_maps').insert({owner_id:user.id,player_name:safeName(profile?.name),title,description,object_count:mapData.length,map_data:mapData,status:'pending'}).select('id,title,status,created_at').single();
+  if(error)throw error;
+  res.status(201).json({ok:true,map:data,message:'Carte envoyée à la modération.'});
+ }catch(e){if(e.message?.includes('carte')||e.message?.includes('objet')||e.message?.includes('nom'))return res.status(400).json({error:e.message});jsonError(res,e,'Impossible d’envoyer la carte.')}
+});
+app.get('/api/creative/events',rateLimit({windowMs:60000,max:40}),async(req,res)=>{
+ try{
+  const {data,error}=await supabase.from('ww_creative_maps').select('id,title,event_title,description,player_name,object_count,event_starts_at,map_data').eq('status','event').order('event_starts_at',{ascending:true,nullsFirst:true}).limit(30);
+  if(error)throw error;
+  res.setHeader('Cache-Control','no-store');res.json({events:data||[]});
+ }catch(e){jsonError(res,e,'Impossible de charger les événements créatifs.')}
+});
+app.get('/api/admin/creative/maps',async(req,res)=>{
+ try{const admin=await requireDeveloper(req,res);if(!admin)return;
+  const status=String(req.query.status||'all');
+  let q=supabase.from('ww_creative_maps').select('id,owner_id,player_name,title,description,object_count,status,event_title,event_starts_at,created_at,map_data').order('created_at',{ascending:false}).limit(100);
+  if(['pending','approved','rejected','event'].includes(status))q=q.eq('status',status);
+  const {data,error}=await q;if(error)throw error;
+  res.setHeader('Cache-Control','no-store');res.json({maps:data||[]});
+ }catch(e){jsonError(res,e,'Impossible de charger les cartes proposées.')}
+});
+app.patch('/api/admin/creative/maps/:id',async(req,res)=>{
+ try{const admin=await requireDeveloper(req,res);if(!admin)return;
+  const id=String(req.params.id||'');
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))return res.status(400).json({error:'Identifiant invalide.'});
+  const status=String(req.body?.status||'');
+  if(!['approved','rejected','event'].includes(status))return res.status(400).json({error:'Statut invalide.'});
+  const patch={status,updated_at:new Date().toISOString()};
+  if(status==='event'){
+   const eventTitle=String(req.body?.eventTitle||'').trim().replace(/[<>\\u0000-\\u001f]/g,'').slice(0,64);
+   if(eventTitle.length<3)return res.status(400).json({error:'Le titre de l’événement est trop court.'});
+   const starts=req.body?.eventStartsAt?new Date(req.body.eventStartsAt):null;
+   if(starts&&!Number.isFinite(starts.getTime()))return res.status(400).json({error:'Date d’événement invalide.'});
+   patch.event_title=eventTitle;patch.event_starts_at=starts?.toISOString()||null;
+  }
+  const {data,error}=await supabase.from('ww_creative_maps').update(patch).eq('id',id).select('id,title,status,event_title,event_starts_at').single();
+  if(error)throw error;res.json({ok:true,map:data});
+ }catch(e){jsonError(res,e,'Impossible de mettre à jour cette carte.')}
+});
+
 // Notifications en jeu et annonces de nouveautés par e-mail (opt-in).
 registerNotificationRoutes(app, supabase, authenticatedUser, requireDeveloper, rateLimit);
 
