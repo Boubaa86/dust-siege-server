@@ -844,6 +844,9 @@ async function paypalRequest(path, token, body) {
   if (!response.ok) {
     const safeIssues = Array.isArray(payload.details) ? payload.details.map(item => ({ issue: String(item.issue || '').slice(0,100), description: String(item.description || '').slice(0,240) })) : [];
     console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown', JSON.stringify(safeIssues));
+    if (safeIssues.some(item => item.issue === 'PAYEE_ACCOUNT_RESTRICTED')) {
+      throw new Error('PAYPAL_PAYEE_ACCOUNT_RESTRICTED');
+    }
     throw new Error('PAYPAL_REQUEST_FAILED');
   }
   return payload;
@@ -1023,6 +1026,7 @@ app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), asyn
     res.json({ok:true,orderId:order.id,approvalUrl:approval.href,modId,name:mod.name,amountCents:mod.cents});
   } catch(e) {
     if(e?.message==='PAYPAL_NOT_CONFIGURED') return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
+    if(e?.message==='PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({error:'PayPal bloque actuellement le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte PayPal doit résoudre cette restriction dans son espace PayPal.'});
     jsonError(res,e,'Impossible de préparer le paiement PayPal du mod.');
   }
 });
