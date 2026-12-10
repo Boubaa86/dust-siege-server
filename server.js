@@ -812,14 +812,24 @@ const PAYPAL_PACKS = Object.freeze({
   'legend-15000': { credits: 15000, cents: 1999, label: 'Pack légende — 15 000 crédits' }
 });
 let paypalAccountRestrictedUntil = 0;
+let paypalCachedAccessToken = '';
+let paypalAccessTokenExpiresAt = 0;
 const paypalConfigured = () =>
   String(process.env.PAYPAL_ENV || '').toLowerCase() === 'live' &&
   !!String(process.env.PAYPAL_CLIENT_ID || '').trim() &&
   !!String(process.env.PAYPAL_CLIENT_SECRET || '').trim() &&
   !!String(process.env.PAYPAL_WEBHOOK_ID || '').trim();
 const paypalBase = () => 'https://api-m.paypal.com';
+function paypalAssertAvailable() {
+  if (paypalAccountRestrictedUntil > Date.now()) {
+    const error = new Error('PAYPAL_PAYEE_ACCOUNT_RESTRICTED');
+    error.retryAfterSeconds = Math.ceil((paypalAccountRestrictedUntil - Date.now()) / 1000);
+    throw error;
+  }
+}
 async function paypalAccessToken() {
   if (!paypalConfigured()) throw new Error('PAYPAL_NOT_CONFIGURED');
+  if (paypalCachedAccessToken && paypalAccessTokenExpiresAt > Date.now() + 60000) return paypalCachedAccessToken;
   const credentials = Buffer.from(
     String(process.env.PAYPAL_CLIENT_ID).trim() + ':' + String(process.env.PAYPAL_CLIENT_SECRET).trim()
   ).toString('base64');
@@ -830,24 +840,35 @@ async function paypalAccessToken() {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || !body.access_token) {
-    console.error('PayPal OAuth failed:', response.status, body.error || body.message || 'unknown');
+    console.error('PayPal OAuth failed:', response.status, body.error || body.message || 'unknown', body.debug_id || '');
     throw new Error('PAYPAL_AUTH_FAILED');
   }
-  return body.access_token;
+  paypalCachedAccessToken = body.access_token;
+  paypalAccessTokenExpiresAt = Date.now() + Math.max(60, Number(body.expires_in || 300)) * 1000;
+  return paypalCachedAccessToken;
 }
-async function paypalRequest(path, token, body) {
+async function paypalRequest(path, token, body, requestId = randomUUID()) {
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  if (body !== undefined) headers['PayPal-Request-Id'] = requestId;
   const response = await fetch(paypalBase() + path, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    headers,
     ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const safeIssues = Array.isArray(payload.details) ? payload.details.map(item => ({ issue: String(item.issue || '').slice(0,100), description: String(item.description || '').slice(0,240) })) : [];
-    console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown', JSON.stringify(safeIssues));
+    console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown', JSON.stringify(safeIssues), payload.debug_id || '');
     if (safeIssues.some(item => item.issue === 'PAYEE_ACCOUNT_RESTRICTED')) {
       paypalAccountRestrictedUntil = Date.now() + 15 * 60 * 1000;
       throw new Error('PAYPAL_PAYEE_ACCOUNT_RESTRICTED');
+    }
+    if (response.status === 422 && safeIssues.some(item => item.issue === 'INSTRUMENT_DECLINED')) throw new Error('PAYPAL_INSTRUMENT_DECLINED');
+    if (response.status === 429) throw new Error('PAYPAL_RATE_LIMITED');
+    if (response.status === 401) {
+      paypalCachedAccessToken = '';
+      paypalAccessTokenExpiresAt = 0;
+      throw new Error('PAYPAL_AUTH_FAILED');
     }
     throw new Error('PAYPAL_REQUEST_FAILED');
   }
@@ -876,6 +897,7 @@ app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), asy
     const user = await authenticatedUser(req, res);
     if (!user) return;
     if (!paypalConfigured()) return res.status(503).json({ error: 'Le paiement PayPal réel n’est pas encore configuré par le responsable du compte.' });
+    paypalAssertAvailable();
     const packId = String(req.body?.packId || '');
     const pack = PAYPAL_PACKS[packId];
     if (!pack) return res.status(400).json({ error: 'Pack de crédits invalide.' });
@@ -917,6 +939,8 @@ app.post('/api/paypal/create-order', rateLimit({ windowMs: 60000, max: 8 }), asy
     if (e?.message === 'PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({ error: 'PayPal bloque le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte doit résoudre la restriction auprès de PayPal.' });
     if (e?.message === 'PAYPAL_AUTH_FAILED') return res.status(503).json({ error: 'PayPal refuse l’authentification de la boutique. Les identifiants API configurés sur le serveur doivent être vérifiés.' });
     if (e?.message === 'PAYPAL_REQUEST_FAILED') return res.status(502).json({ error: 'PayPal a refusé la préparation du paiement. Aucun crédit n’a été ajouté. Réessaie plus tard.' });
+    if (e?.message === 'PAYPAL_INSTRUMENT_DECLINED') return res.status(409).json({ error: 'Le moyen de paiement a été refusé par PayPal. Choisis-en un autre.' });
+    if (e?.message === 'PAYPAL_RATE_LIMITED') return res.status(429).json({ error: 'PayPal reçoit trop de demandes. Attends un instant puis réessaie.' });
     jsonError(res, e, 'Impossible de préparer le paiement PayPal.');
   }
 });
@@ -954,6 +978,9 @@ app.post('/api/paypal/capture-order', rateLimit({ windowMs: 60000, max: 12 }), a
       credits: Number(delivery.credits || row.credits), balance: delivery.balance ?? null });
   } catch (e) {
     if (e?.message === 'PAYPAL_NOT_CONFIGURED') return res.status(503).json({ error: 'Le paiement PayPal n’est pas configuré.' });
+    if (e?.message === 'PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({ error: 'Le compte vendeur PayPal est restreint. Aucun crédit ne sera ajouté tant que PayPal n’aura pas levé le blocage.' });
+    if (e?.message === 'PAYPAL_INSTRUMENT_DECLINED') return res.status(409).json({ error: 'PayPal a refusé le moyen de paiement. Choisis-en un autre.' });
+    if (e?.message === 'PAYPAL_RATE_LIMITED') return res.status(429).json({ error: 'PayPal reçoit trop de demandes. Attends un instant puis réessaie.' });
     jsonError(res, e, 'Impossible de confirmer et livrer les crédits.');
   }
 });
@@ -1006,6 +1033,7 @@ app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), asyn
     res.setHeader('Cache-Control','no-store');
     const user = await authenticatedUser(req,res); if(!user) return;
     if(!paypalConfigured()) return res.status(503).json({error:'Le paiement PayPal réel doit être configuré et validé par le responsable adulte du compte.'});
+    paypalAssertAvailable();
     const modId = String(req.body?.modId||'').trim();
     const mod = WW_MOD_PAYPAL_CATALOG[modId];
     if(!mod) return res.status(400).json({error:'Mod premium inconnu.'});
@@ -1048,6 +1076,8 @@ app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), asyn
     if(e?.message==='PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({error:'PayPal bloque le compte vendeur (compte marchand restreint). Aucun paiement n’a été créé. Le titulaire du compte doit résoudre la restriction auprès de PayPal.'});
     if(e?.message==='PAYPAL_AUTH_FAILED') return res.status(503).json({error:'PayPal refuse l’authentification de la boutique. Les identifiants API configurés sur le serveur doivent être vérifiés.'});
     if(e?.message==='PAYPAL_REQUEST_FAILED') return res.status(502).json({error:'PayPal a refusé la préparation du paiement. Aucun mod n’a été débloqué. Réessaie plus tard.'});
+    if(e?.message==='PAYPAL_INSTRUMENT_DECLINED') return res.status(409).json({error:'Le moyen de paiement a été refusé par PayPal. Choisis-en un autre.'});
+    if(e?.message==='PAYPAL_RATE_LIMITED') return res.status(429).json({error:'PayPal reçoit trop de demandes. Attends un instant puis réessaie.'});
     jsonError(res,e,'Impossible de préparer le paiement PayPal du mod.');
   }
 });
@@ -1081,6 +1111,9 @@ app.post('/api/paypal/capture-mod-order', rateLimit({windowMs:60000,max:12}), as
     res.json({ok:true,delivered:true,alreadyDelivered:!!delivery.alreadyDelivered,modId:row.mod_id,name:row.mod_name});
   } catch(e) {
     if(e?.message==='PAYPAL_NOT_CONFIGURED') return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
+    if(e?.message==='PAYPAL_PAYEE_ACCOUNT_RESTRICTED') return res.status(503).json({error:'Le compte vendeur PayPal est restreint. Aucun mod ne sera débloqué tant que PayPal n’aura pas levé le blocage.'});
+    if(e?.message==='PAYPAL_INSTRUMENT_DECLINED') return res.status(409).json({error:'PayPal a refusé le moyen de paiement. Choisis-en un autre.'});
+    if(e?.message==='PAYPAL_RATE_LIMITED') return res.status(429).json({error:'PayPal reçoit trop de demandes. Attends un instant puis réessaie.'});
     jsonError(res,e,'Impossible de confirmer et débloquer le mod.');
   }
 });
