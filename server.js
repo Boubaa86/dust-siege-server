@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { supabase, authSupabase } from './supabase.js';
+import { WW_MOD_PAYPAL_CATALOG } from './ww-mod-paypal-catalog.js';
 import { registerSocialRoutes } from './social-routes.js';
 import { registerNotificationRoutes } from './notifications.js';
 import agoraToken from 'agora-token';
@@ -937,6 +938,102 @@ app.post('/api/paypal/capture-order', rateLimit({ windowMs: 60000, max: 12 }), a
     jsonError(res, e, 'Impossible de confirmer et livrer les crédits.');
   }
 });
+
+/* Achat direct des 100 mods premium par PayPal — prix et catalogue contrôlés côté serveur. */
+function paypalModMoneyMatches(value, currency, mod) {
+  return String(currency || '').toUpperCase() === 'EUR' &&
+    Math.round(Number(value) * 100) === mod.cents;
+}
+app.get('/api/mods/purchases', async (req,res) => {
+  try {
+    res.setHeader('Cache-Control','no-store');
+    const user = await authenticatedUser(req,res); if(!user) return;
+    const {data,error} = await supabase.from('ww_mod_purchases')
+      .select('mod_id,mod_name,price_cents,created_at')
+      .eq('user_id',user.id).order('created_at',{ascending:false}).limit(150);
+    if(error) throw error;
+    res.json({items:(data||[]).map(row=>({id:row.mod_id,name:row.mod_name,priceCents:row.price_cents,createdAt:row.created_at}))});
+  } catch(e) { jsonError(res,e,'Impossible de charger les mods achetés.'); }
+});
+app.post('/api/paypal/create-mod-order', rateLimit({windowMs:60000,max:8}), async (req,res) => {
+  try {
+    res.setHeader('Cache-Control','no-store');
+    const user = await authenticatedUser(req,res); if(!user) return;
+    if(!paypalConfigured()) return res.status(503).json({error:'Le paiement PayPal réel doit être configuré et validé par le responsable adulte du compte.'});
+    const modId = String(req.body?.modId||'').trim();
+    const mod = WW_MOD_PAYPAL_CATALOG[modId];
+    if(!mod) return res.status(400).json({error:'Mod premium inconnu.'});
+    const {data:owned,error:ownedError} = await supabase.from('ww_mod_purchases')
+      .select('mod_id').eq('user_id',user.id).eq('mod_id',modId).maybeSingle();
+    if(ownedError) throw ownedError;
+    if(owned) return res.status(409).json({error:'Tu possèdes déjà ce mod.'});
+    const internalId = randomUUID();
+    const {error:insertError} = await supabase.from('ww_mod_paypal_orders').insert({
+      id:internalId,user_id:user.id,mod_id:modId,mod_name:mod.name,
+      amount_cents:mod.cents,currency:'EUR',status:'pending'
+    });
+    if(insertError) throw insertError;
+    const token = await paypalAccessToken();
+    const hubUrl = String(process.env.PAYPAL_RETURN_URL || 'https://dust-siege-hub.onrender.com/').trim();
+    const order = await paypalRequest('/v2/checkout/orders',token,{
+      intent:'CAPTURE',
+      purchase_units:[{
+        reference_id:internalId,custom_id:internalId,invoice_id:'WWMOD-'+internalId,
+        description:'Mod WARWORLD : '+mod.name,
+        amount:{currency_code:'EUR',value:(mod.cents/100).toFixed(2)}
+      }],
+      application_context:{
+        brand_name:'WARWORLD',user_action:'PAY_NOW',
+        return_url:hubUrl+(hubUrl.includes('?')?'&':'?')+'paypal=mod-return',
+        cancel_url:hubUrl+(hubUrl.includes('?')?'&':'?')+'paypal=mod-cancel'
+      }
+    });
+    if(!order.id||!Array.isArray(order.links)) throw new Error('PAYPAL_ORDER_INVALID');
+    const approval=order.links.find(link=>link.rel==='approve'||link.rel==='payer-action');
+    if(!approval?.href) throw new Error('PAYPAL_APPROVAL_LINK_MISSING');
+    const {error:updateError}=await supabase.from('ww_mod_paypal_orders')
+      .update({paypal_order_id:order.id,status:'created'}).eq('id',internalId).eq('user_id',user.id);
+    if(updateError) throw updateError;
+    res.json({ok:true,orderId:order.id,approvalUrl:approval.href,modId,name:mod.name,amountCents:mod.cents});
+  } catch(e) {
+    if(e?.message==='PAYPAL_NOT_CONFIGURED') return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
+    jsonError(res,e,'Impossible de préparer le paiement PayPal du mod.');
+  }
+});
+app.post('/api/paypal/capture-mod-order', rateLimit({windowMs:60000,max:12}), async (req,res) => {
+  try {
+    res.setHeader('Cache-Control','no-store');
+    const user=await authenticatedUser(req,res); if(!user) return;
+    if(!paypalConfigured()) return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
+    const orderId=String(req.body?.orderId||'').trim();
+    if(!/^[A-Z0-9-]{8,80}$/i.test(orderId)) return res.status(400).json({error:'Commande PayPal invalide.'});
+    const {data:row,error:lookupError}=await supabase.from('ww_mod_paypal_orders')
+      .select('*').eq('paypal_order_id',orderId).eq('user_id',user.id).maybeSingle();
+    if(lookupError) throw lookupError;
+    if(!row) return res.status(404).json({error:'Commande PayPal introuvable pour ce compte WARWORLD.'});
+    if(row.status==='paid') return res.json({ok:true,delivered:true,alreadyDelivered:true,modId:row.mod_id,name:row.mod_name});
+    const mod=WW_MOD_PAYPAL_CATALOG[row.mod_id];
+    if(!mod||row.amount_cents!==mod.cents||row.currency!=='EUR')
+      return res.status(409).json({error:'Le prix de cette commande ne correspond pas au catalogue officiel.'});
+    const token=await paypalAccessToken();
+    const capture=await paypalRequest('/v2/checkout/orders/'+encodeURIComponent(orderId)+'/capture',token,{});
+    const purchase=capture.purchase_units?.[0],captureData=purchase?.payments?.captures?.[0];
+    if(capture.status!=='COMPLETED'||captureData?.status!=='COMPLETED'||
+       purchase?.custom_id!==row.id||
+       !paypalModMoneyMatches(captureData?.amount?.value,captureData?.amount?.currency_code,mod))
+      return res.status(409).json({error:'PayPal n’a pas confirmé le montant attendu. Le mod n’a pas été débloqué.'});
+    const {data:delivery,error:deliveryError}=await supabase.rpc('ww_paypal_fulfill_mod_order',{
+      p_internal_order_id:row.id,p_capture_id:String(captureData.id||'')
+    });
+    if(deliveryError) throw deliveryError;
+    if(!delivery?.ok) return res.status(409).json({error:'Paiement reçu, mais déblocage à vérifier. Contacte le support WARWORLD.'});
+    res.json({ok:true,delivered:true,alreadyDelivered:!!delivery.alreadyDelivered,modId:row.mod_id,name:row.mod_name});
+  } catch(e) {
+    if(e?.message==='PAYPAL_NOT_CONFIGURED') return res.status(503).json({error:'Le paiement PayPal n’est pas configuré.'});
+    jsonError(res,e,'Impossible de confirmer et débloquer le mod.');
+  }
+});
+
 app.post('/api/paypal/webhook', rateLimit({ windowMs: 60000, max: 60 }), async (req, res) => {
   try {
     if (!paypalConfigured()) return res.sendStatus(503);
@@ -958,7 +1055,22 @@ app.post('/api/paypal/webhook', rateLimit({ windowMs: 60000, max: 60 }), async (
     if (!/^[0-9a-f-]{36}$/i.test(internalId)) return res.json({ received: true, ignored: true });
     const { data: row, error } = await supabase.from('ww_paypal_orders').select('*').eq('id', internalId).maybeSingle();
     if (error) throw error;
-    if (!row) return res.json({ received: true, ignored: true });
+    if (!row) {
+      const {data:modOrder,error:modLookupError}=await supabase.from('ww_mod_paypal_orders')
+        .select('*').eq('id',internalId).maybeSingle();
+      if(modLookupError) throw modLookupError;
+      if(!modOrder) return res.json({received:true,ignored:true});
+      const mod=WW_MOD_PAYPAL_CATALOG[modOrder.mod_id];
+      if(!mod||modOrder.amount_cents!==mod.cents||modOrder.currency!=='EUR'||
+         resource.status!=='COMPLETED'||
+         !paypalModMoneyMatches(resource.amount?.value,resource.amount?.currency_code,mod)) return res.sendStatus(400);
+      const {data:delivery,error:deliveryError}=await supabase.rpc('ww_paypal_fulfill_mod_order',{
+        p_internal_order_id:modOrder.id,p_capture_id:String(resource.id||'')
+      });
+      if(deliveryError) throw deliveryError;
+      if(!delivery?.ok) return res.status(409).json({received:true,delivered:false});
+      return res.json({received:true,delivered:true,modId:modOrder.mod_id});
+    }
     const pack = PAYPAL_PACKS[row.pack_id];
     if (!pack || resource.status !== 'COMPLETED' ||
         !paypalMoneyMatches(resource.amount?.value, resource.amount?.currency_code, pack)) return res.sendStatus(400);
