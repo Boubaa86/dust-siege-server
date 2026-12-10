@@ -811,7 +811,7 @@ const PAYPAL_PACKS = Object.freeze({
   'elite-7000': { credits: 7000, cents: 999, label: 'Pack élite — 7 000 crédits' },
   'legend-15000': { credits: 15000, cents: 1999, label: 'Pack légende — 15 000 crédits' }
 });
-let paypalAccountRestrictionDetected = false;
+let paypalAccountRestrictedUntil = 0;
 const paypalConfigured = () =>
   String(process.env.PAYPAL_ENV || '').toLowerCase() === 'live' &&
   !!String(process.env.PAYPAL_CLIENT_ID || '').trim() &&
@@ -846,7 +846,7 @@ async function paypalRequest(path, token, body) {
     const safeIssues = Array.isArray(payload.details) ? payload.details.map(item => ({ issue: String(item.issue || '').slice(0,100), description: String(item.description || '').slice(0,240) })) : [];
     console.error('PayPal API failed:', response.status, payload.name || payload.message || 'unknown', JSON.stringify(safeIssues));
     if (safeIssues.some(item => item.issue === 'PAYEE_ACCOUNT_RESTRICTED')) {
-      paypalAccountRestrictionDetected = true;
+      paypalAccountRestrictedUntil = Date.now() + 15 * 60 * 1000;
       throw new Error('PAYPAL_PAYEE_ACCOUNT_RESTRICTED');
     }
     throw new Error('PAYPAL_REQUEST_FAILED');
@@ -859,7 +859,7 @@ function paypalMoneyMatches(value, currency, pack) {
 }
 app.get('/api/paypal/status', (_req,res) => {
   res.setHeader('Cache-Control','no-store');
-  const restricted = paypalAccountRestrictionDetected;
+  const restricted = paypalAccountRestrictedUntil > Date.now();
   res.json({
     available: paypalConfigured() && !restricted,
     reason: restricted ? 'merchant_restricted' : (paypalConfigured() ? null : 'not_configured'),
