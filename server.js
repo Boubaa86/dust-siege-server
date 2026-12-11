@@ -691,6 +691,40 @@ app.get('/api/admin/integrations',async(req,res)=>{
 
 app.get('/api/sauvegarde',async(req,res)=>{try{const u=await authenticatedUser(req,res);if(!u)return;const {data,error}=await supabase.from('game_saves').select('data, updated_at').eq('user_id',u.id).maybeSingle();if(error)throw error;res.json({data:data?.data||{},updated_at:data?.updated_at||null})}catch(e){jsonError(res,e,'Impossible de charger la sauvegarde.')}});
 app.put('/api/sauvegarde',async(req,res)=>{try{const u=await authenticatedUser(req,res);if(!u)return;const d=req.body?.data;if(!d||typeof d!=='object'||Array.isArray(d))return res.status(400).json({error:'Données de sauvegarde invalides.'});const {error}=await supabase.from('game_saves').upsert({user_id:u.id,data:d,updated_at:new Date().toISOString()},{onConflict:'user_id'});if(error)throw error;res.json({ok:true})}catch(e){jsonError(res,e,'Impossible d’enregistrer la sauvegarde.')}});
+/* Native Unity client progress is stored in its own namespace.
+   This deliberately preserves the browser game's existing save fields. */
+app.get('/api/unity/progress',async(req,res)=>{
+  try{
+    const u=await authenticatedUser(req,res);if(!u)return;
+    const {data,error}=await supabase.from('game_saves').select('data, updated_at').eq('user_id',u.id).maybeSingle();
+    if(error)throw error;
+    const current=data?.data&&typeof data.data==='object'&&!Array.isArray(data.data)?data.data:{};
+    const progress=current.unityNative&&typeof current.unityNative==='object'&&!Array.isArray(current.unityNative)?current.unityNative:{};
+    res.setHeader('Cache-Control','no-store');
+    res.json({data:progress,updated_at:data?.updated_at||null});
+  }catch(e){jsonError(res,e,'Impossible de charger la progression Unity.')}
+});
+app.put('/api/unity/progress',rateLimit({windowMs:60000,max:30}),async(req,res)=>{
+  try{
+    const u=await authenticatedUser(req,res);if(!u)return;
+    const input=req.body?.data;
+    if(!input||typeof input!=='object'||Array.isArray(input))return res.status(400).json({error:'Progression Unity invalide.'});
+    const number=(value,max)=>Math.max(0,Math.min(max,Math.floor(Number(value)||0)));
+    const progress={
+      bank:number(input.bank,1000000000),
+      xp:number(input.xp,1000000000),
+      kills:number(input.kills,1000000000),
+      bestWave:number(input.bestWave,1000000)
+    };
+    const {data:existing,error:readError}=await supabase.from('game_saves').select('data').eq('user_id',u.id).maybeSingle();
+    if(readError)throw readError;
+    const current=existing?.data&&typeof existing.data==='object'&&!Array.isArray(existing.data)?existing.data:{};
+    const merged={...current,unityNative:progress};
+    const {error}=await supabase.from('game_saves').upsert({user_id:u.id,data:merged,updated_at:new Date().toISOString()},{onConflict:'user_id'});
+    if(error)throw error;
+    res.json({ok:true,data:progress});
+  }catch(e){jsonError(res,e,'Impossible d’enregistrer la progression Unity.')}
+});
 app.post('/score',async(req,res)=>{try{const id=safeId(req.body?.id);if(!id)return res.status(400).json({error:'Identifiant joueur manquant.'});const old=await getPlayer(id),score=Math.floor(num(req.body?.score)),wave=Math.floor(num(req.body?.wave,0,10000));const p=await putPlayer(id,{name:safeName(req.body?.name),score:Math.max(old?.score||0,score),wave:Math.max(old?.wave||0,wave),games:(old?.games||0)+1});res.json({ok:true,score:p.score,wave:p.wave})}catch(e){jsonError(res,e,'Impossible d’enregistrer le score. Vérifie la table Dust Siege dans Supabase.')}});
 app.get('/top',async(_req,res)=>{try{const {data,error}=await supabase.from(TABLE).select('name, score, wave').order('score',{ascending:false}).limit(20);if(error)throw error;res.json((data||[]).map(p=>({n:p.name||'Joueur',s:p.score||0,w:p.wave||0})))}catch(e){jsonError(res,e,'Impossible de charger le classement.')}});
 app.get('/tournoi',async(_req,res)=>{try{const now=new Date(),start=new Date(now);start.setUTCHours(0,0,0,0);start.setUTCDate(start.getUTCDate()-((start.getUTCDay()+6)%7));const end=new Date(start);end.setUTCDate(end.getUTCDate()+7);const {data,error}=await supabase.from(TABLE).select('name, score, wave, updated_at').gte('updated_at',start.toISOString()).lt('updated_at',end.toISOString()).order('score',{ascending:false}).limit(20);if(error)throw error;res.json({endsIn:Math.max(0,end-now),list:(data||[]).map(p=>({n:p.name||'Joueur',s:p.score||0,w:p.wave||0}))})}catch(e){jsonError(res,e,'Impossible de charger le tournoi.')}});
